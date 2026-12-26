@@ -30,9 +30,9 @@ jobs:
           rm -rf dist
           mkdir -p dist
           cp target/wasm32-unknown-unknown/release/agent2api_wasm_freecode.wasm dist/freecode.wasm
-          cp pack.json wasm.json dist/
+          cp pack.json wasm.json LICENSE dist/
           cp -r assets dist/assets
-          (cd dist && zip -r "../agent2api-wasm-freecode-${VERSION}-wasm32-unknown-unknown.zip" pack.json wasm.json freecode.wasm assets)
+          (cd dist && zip -r "../agent2api-wasm-freecode-${VERSION}-wasm32-unknown-unknown.zip" pack.json wasm.json LICENSE freecode.wasm assets)
           sha256sum "agent2api-wasm-freecode-${VERSION}-wasm32-unknown-unknown.zip" > "agent2api-wasm-freecode-${VERSION}-wasm32-unknown-unknown.zip.sha256"
           unzip -l "agent2api-wasm-freecode-${VERSION}-wasm32-unknown-unknown.zip"
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
