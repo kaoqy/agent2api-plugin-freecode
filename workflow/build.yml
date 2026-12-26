@@ -1,0 +1,60 @@
+name: build-and-release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build WASM
+        run: cargo build --release --target wasm32-unknown-unknown
+
+      - name: Package plugin
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./pack.json').version")
+          rm -rf dist
+          mkdir -p dist
+          cp target/wasm32-unknown-unknown/release/agent2api_wasm_freecode.wasm dist/freecode.wasm
+          cp pack.json wasm.json dist/
+          cp -r assets dist/assets
+          (cd dist && zip -r "../agent2api-wasm-freecode-${VERSION}-wasm32-unknown-unknown.zip" pack.json wasm.json freecode.wasm assets)
+          sha256sum "agent2api-wasm-freecode-${VERSION}-wasm32-unknown-unknown.zip" > "agent2api-wasm-freecode-${VERSION}-wasm32-unknown-unknown.zip.sha256"
+          unzip -l "agent2api-wasm-freecode-${VERSION}-wasm32-unknown-unknown.zip"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Verify artifact layout, size and WASM imports
+        run: node tools/verify-artifact.mjs
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent2api-wasm-freecode-${{ env.VERSION }}
+          path: |
+            agent2api-wasm-freecode-*.zip
+            agent2api-wasm-freecode-*.sha256
+
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          name: v${{ env.VERSION }}
+          generate_release_notes: true
+          files: |
+            agent2api-wasm-freecode-*.zip
+            agent2api-wasm-freecode-*.sha256
