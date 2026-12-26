@@ -1,0 +1,345 @@
+//! 对话转发：OpenAI Chat 请求 → 宿主 `protocol.request` 转 Anthropic Messages →
+//! 调 freecode 上游推理端点 → Anthropic SSE 经宿主 `protocol.convert.v1` 转回
+//! OpenAI Chat SSE，流式推给网关。
+//!
+//! 协议转换（工具调用、思考、图片、usage）全部交给宿主转换器，本文件只处理
+//! freecode 的鉴权/设备错误、结束帧校验与流内错误。
+
+use agent2api_wasm_sdk::{
+    self as sdk, json, protocol, sse::SseDecoder, Error, Result, Value,
+};
+
+use crate::client;
+use crate::config;
+use crate::crypto::{text, uuid_v4};
+use crate::errors;
+
+pub fn strip_model(raw: &str) -> String {
+    let raw = raw.trim();
+    raw.strip_prefix("freecode/")
+        .or_else(|| raw.strip_prefix("freecode:"))
+        .unwrap_or(raw)
+        .trim()
+        .to_string()
+}
+
+struct Output {
+    decoder: SseDecoder,
+    started: bool,
+    done: bool,
+    content: bool,
+    finish: bool,
+    pending: Vec<Value>,
+    pending_bytes: usize,
+}
+
+impl Output {
+    fn new() -> Self {
+        Self {
+            decoder: SseDecoder::default(),
+            started: false,
+            done: false,
+            content: false,
+            finish: false,
+            pending: Vec::new(),
+            pending_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8], model: &str) -> Result<()> {
+        for data in self.decoder.push(bytes)? {
+            if self.done {
+                break;
+            }
+            let trimmed = data.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == "[DONE]" {
+                if !self.finish {
+                    return Err(Error::http(502, "FreeCode 上游未返回有效结束原因"));
+                }
+                self.flush()?;
+                sdk::stream_bytes(b"data: [DONE]\n\n")?;
+                self.done = true;
+                break;
+            }
+            let mut value: Value = serde_json::from_str(trimmed)
+                .map_err(|_| Error::http(502, "FreeCode 转换后的流式事件不是有效 JSON"))?;
+            if value.get("error").is_some_and(|error| !error.is_null()) {
+                return Err(stream_error(&value));
+            }
+            let choices = value["choices"]
+                .as_array()
+                .cloned()
+                .ok_or_else(|| Error::http(502, "FreeCode 转换后的流式事件缺少 choices"))?;
+            for choice in &choices {
+                self.content |= ["content", "reasoning_content", "reasoning"]
+                    .iter()
+                    .any(|key| {
+                        choice["delta"][*key]
+                            .as_str()
+                            .is_some_and(|text| !text.is_empty())
+                    })
+                    || choice["delta"]["tool_calls"]
+                        .as_array()
+                        .is_some_and(|calls| !calls.is_empty())
+                    || choice["delta"]["function_call"].is_object();
+                self.finish |= choice["finish_reason"]
+                    .as_str()
+                    .is_some_and(|reason| !reason.is_empty());
+            }
+            value["model"] = json!(model);
+            if self.started {
+                sdk::stream_event(&value)?;
+            } else {
+                self.pending_bytes = self.pending_bytes.saturating_add(data.len());
+                if self.pending.len() >= 128 || self.pending_bytes > 1024 * 1024 {
+                    return Err(Error::http(502, "FreeCode 仅返回控制帧，没有有效内容"));
+                }
+                self.pending.push(value);
+                if self.content || self.finish {
+                    self.flush()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if !self.started {
+            sdk::stream_head(200)?;
+            self.started = true;
+        }
+        for event in self.pending.drain(..) {
+            sdk::stream_event(&event)?;
+        }
+        self.pending_bytes = 0;
+        Ok(())
+    }
+}
+
+fn upstream_error_from_event(event: &Value, version: &str) -> Error {
+    let error = &event["error"];
+    let code = {
+        let value = text(error, &["code", "type"]);
+        if value.is_empty() {
+            text(event, &["code"])
+        } else {
+            value
+        }
+    };
+    let message = {
+        let value = text(error, &["message", "msg"]);
+        if value.is_empty() {
+            text(event, &["message"])
+        } else {
+            value
+        }
+    };
+    let status = error["status"]
+        .as_u64()
+        .or_else(|| event["status"].as_u64())
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|status| (400..600).contains(status))
+        .unwrap_or(502);
+    errors::upstream_fields(status, &code, &message, version)
+}
+
+fn stream_error(value: &Value) -> Error {
+    upstream_error_from_event(value, &config::client_version())
+}
+
+fn finish_reason(stop: &str) -> &'static str {
+    match stop {
+        "end_turn" | "stop_sequence" | "pause_turn" => "stop",
+        "max_tokens" => "length",
+        "tool_use" => "tool_calls",
+        "refusal" => "content_filter",
+        _ => "stop",
+    }
+}
+
+/// 上游若忽略 stream=true 直接返回完整 Anthropic message，转成单个 chunk。
+fn emit_message_json(value: &Value, model: &str, version: &str) -> Result<()> {
+    if value["type"] == "error" || value.get("error").is_some_and(|error| !error.is_null()) {
+        return Err(upstream_error_from_event(value, version));
+    }
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls = Vec::new();
+    let mut tool_index = 0usize;
+    for block in value["content"].as_array().into_iter().flatten() {
+        match block["type"].as_str() {
+            Some("text") => {
+                if let Some(text) = block["text"].as_str() {
+                    content.push_str(text);
+                }
+            }
+            Some("thinking") => {
+                if let Some(text) = block["thinking"].as_str() {
+                    reasoning.push_str(text);
+                }
+            }
+            Some("tool_use") => {
+                let id = block["id"].as_str().unwrap_or("").to_string();
+                let name = block["name"].as_str().unwrap_or("").to_string();
+                let arguments = serde_json::to_string(&block["input"]).unwrap_or_else(|_| "{}".to_string());
+                tool_calls.push(json!({
+                    "index": tool_index,
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": arguments }
+                }));
+                tool_index += 1;
+            }
+            _ => {}
+        }
+    }
+    let input_tokens = value["usage"]["input_tokens"].as_i64().unwrap_or(0);
+    let output_tokens = value["usage"]["output_tokens"].as_i64().unwrap_or(0);
+    let mut delta = json!({ "role": "assistant", "content": content });
+    if !reasoning.is_empty() {
+        delta["reasoning_content"] = json!(reasoning);
+    }
+    if !tool_calls.is_empty() {
+        delta["tool_calls"] = json!(tool_calls);
+    }
+    let chunk = json!({
+        "id": value["id"].as_str().unwrap_or("msg_freecode"),
+        "object": "chat.completion.chunk",
+        "created": (sdk::now() / 1000).max(0),
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason(value["stop_reason"].as_str().unwrap_or("end_turn"))
+        }],
+        "usage": {
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens
+        }
+    });
+    sdk::stream_head(200)?;
+    sdk::stream_event(&chunk)?;
+    sdk::stream_bytes(b"data: [DONE]\n\n")?;
+    Ok(())
+}
+
+pub fn forward(mut params: Value) -> Result<()> {
+    let mut original = sdk::take_body(&mut params).unwrap_or(Value::Null);
+    drop(params);
+    if !original.is_object() {
+        return Err(Error::http(400, "FreeCode 请求体必须是 JSON 对象"));
+    }
+    let raw_model = original["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(config::DEFAULT_MODEL);
+    let wire_model = strip_model(raw_model);
+    if wire_model.is_empty() || wire_model.len() > 256 || wire_model.chars().any(char::is_control) {
+        return Err(Error::http(400, "FreeCode 模型名无效"));
+    }
+    let model = raw_model.to_string();
+    original["stream"] = json!(true);
+    let mut body = protocol::request("anthropic", &original, &wire_model)?;
+    drop(original);
+    let object = body
+        .as_object_mut()
+        .ok_or_else(|| Error::http(502, "FreeCode 协议转换未返回有效请求体"))?;
+    object.insert("stream".to_string(), json!(true));
+    object.insert("model".to_string(), json!(wire_model));
+
+    let conversation = uuid_v4()?;
+    let created_at = sdk::now().max(1);
+    let version = config::client_version();
+    let mut response = client::send_account(
+        "POST",
+        config::MESSAGES_URL,
+        json!({ "content-type": "application/json", "accept": "text/event-stream" }),
+        Some(&body),
+        Some("desktop"),
+        Some((&conversation, created_at)),
+        3_600_000,
+    )?;
+    let status = response.status;
+    let content_type = response.headers["content-type"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !(200..300).contains(&status) {
+        let bytes = response.bytes(1024 * 1024).unwrap_or_default();
+        let value = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
+            json!({ "message": String::from_utf8_lossy(&bytes).chars().take(400).collect::<String>() })
+        });
+        return Err(errors::upstream(status, &value, &version));
+    }
+    if content_type.contains("text/html") {
+        return Err(Error::http(502, "FreeCode 返回了网页而不是模型回答"));
+    }
+    if content_type.contains("application/json") {
+        let bytes = response.bytes(4 * 1024 * 1024)?;
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::http(502, "FreeCode 上游返回了无法解析的 JSON"))?;
+        return emit_message_json(&value, &model, &version);
+    }
+
+    let mut converter = protocol::Converter::new("anthropic", &wire_model)?;
+    let mut upstream_decoder = SseDecoder::default();
+    let mut upstream_complete = false;
+    let mut output = Output::new();
+    let result = (|| -> Result<()> {
+        while let Some(bytes) = response.read()? {
+            for data in upstream_decoder.push(&bytes)? {
+                let trimmed = data.trim();
+                if trimmed.is_empty() || trimmed == "[DONE]" {
+                    continue;
+                }
+                let event: Value = serde_json::from_str(trimmed)
+                    .map_err(|_| Error::http(502, "FreeCode 上游 Anthropic 事件不是有效 JSON"))?;
+                if event["type"] == "error"
+                    || event.get("error").is_some_and(|error| !error.is_null())
+                {
+                    return Err(upstream_error_from_event(&event, &version));
+                }
+                if event["type"] == "message_stop" {
+                    upstream_complete = true;
+                }
+                let converted = converter.push(format!("data: {trimmed}\n\n").as_bytes())?;
+                output.push(&converted, &model)?;
+                if output.done {
+                    break;
+                }
+            }
+            if output.done {
+                break;
+            }
+        }
+        if !upstream_complete && !output.done {
+            return Err(
+                Error::http(502, "FreeCode 上游流未收到 message_stop，未伪造完成帧")
+                    .with_code("runtime_stream_interrupted"),
+            );
+        }
+        if !output.done {
+            let tail = converter.finish()?;
+            output.push(&tail, &model)?;
+        }
+        if !output.done {
+            return Err(
+                Error::http(502, "FreeCode 上游流提前中断，未收到完整结束标记")
+                    .with_code("runtime_stream_interrupted"),
+            );
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if output.started && !output.done {
+            let _ = sdk::stream_event(&errors::event(&error));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
