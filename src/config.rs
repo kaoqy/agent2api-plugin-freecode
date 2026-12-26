@@ -18,6 +18,7 @@ pub const TOKEN_URL: &str = "https://auth.freecode.sh/api/auth/oauth2/token";
 pub const SESSION_URL: &str = "https://api.freecode.sh/api/auth/get-session";
 pub const CATALOG_URL: &str = "https://api.freecode.sh/api/workspace/funded-models";
 pub const MESSAGES_URL: &str = "https://api.freecode.sh/api/workspace/inference/v1/messages";
+pub const USAGE_URL: &str = "https://api.freecode.sh/api/workspace/usage";
 
 pub const CLIENT_ID: &str = "freecode-cli";
 pub const OAUTH_SCOPE: &str = "openid profile email offline_access freecode:inference";
@@ -70,8 +71,8 @@ pub fn schema() -> Value {
             {
                 "key": "clientVersion",
                 "label": "客户端版本号",
-                "type": "text",
-                "default": "",
+                "type": "string",
+                "default": DEFAULT_CLIENT_VERSION,
                 "trim": true,
                 "empty_is_default": true,
                 "max_length": 64,
@@ -81,12 +82,12 @@ pub fn schema() -> Value {
             {
                 "key": "timezone",
                 "label": "设备时区",
-                "type": "text",
-                "default": "",
+                "type": "string",
+                "default": DEFAULT_TIMEZONE,
                 "trim": true,
                 "empty_is_default": true,
                 "max_length": 64,
-                "pattern": "^[A-Za-z0-9_/+\\-]*$",
+                "pattern": "^[A-Za-z0-9_/+-]*$",
                 "description": format!("仅用于 x-freecode-timezone 请求头；留空使用 {DEFAULT_TIMEZONE}。")
             }
         ]
