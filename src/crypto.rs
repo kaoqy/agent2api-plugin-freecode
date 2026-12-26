@@ -1,6 +1,6 @@
 //! 小型密码/编码工具：只用宿主注入的安全随机与 RustCrypto，不接触系统接口。
 
-use agent2api_wasm_sdk::{self as sdk, json, Error, Result};
+use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 use base64::Engine;
 use sha2::{Digest, Sha256};
 
