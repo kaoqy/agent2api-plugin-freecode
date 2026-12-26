@@ -1,0 +1,786 @@
+#!/usr/bin/env node
+// 本地模拟 Agent2API WASM 宿主：解析 a2a_call、实现宿主能力、校验 DPoP/请求头，
+// 并对插件做端到端（无真实网络）测试。
+//
+// 用法：node tools/mock-host.mjs path/to/freecode.wasm
+
+import fs from 'node:fs'
+import crypto from 'node:crypto'
+import process from 'node:process'
+
+const wasmPath = process.argv[2]
+if (!wasmPath) {
+  console.error('usage: node tools/mock-host.mjs <freecode.wasm>')
+  process.exit(2)
+}
+
+/* ───────── 断言/结果 ───────── */
+let failed = 0
+const pass = (name, detail = '') => console.log(`  ✓ ${name}${detail ? ` — ${detail}` : ''}`)
+const fail = (name, detail = '') => { failed++; console.error(`  ✗ ${name}${detail ? ` — ${detail}` : ''}`) }
+const check = (cond, name, detail = '') => (cond ? pass(name, detail) : fail(name, detail))
+const eq = (a, b, name) => check(JSON.stringify(a) === JSON.stringify(b), name, JSON.stringify(a))
+
+/* ───────── 工具 ───────── */
+const b64 = (buf) => Buffer.from(buf).toString('base64')
+const unb64 = (str) => Buffer.from(str, 'base64')
+const b64url = (buf) => Buffer.from(buf).toString('base64url')
+const sha256 = (data) => crypto.createHash('sha256').update(data).digest()
+const sha256b64url = (text) => b64url(sha256(text))
+const sleep = () => {}
+
+let now = 1_800_000_000_000
+let currentFlow = 'flow-1'
+
+/* ───────── 假上游状态 ───────── */
+const upstream = {
+  deviceRequests: [],
+  tokenRequests: [],
+  sessionRequests: [],
+  catalogRequests: [],
+  inferenceRequests: [],
+  refreshTokens: new Set(['rt_1']),
+  accessTokens: new Set(['at_1']),
+  tokenPollPlan: [{ pending: true }, { success: true }],
+  refreshPlan: [],
+  sessionPlan: [],
+  catalogPlan: [],
+  inferencePlan: [],
+  messageCounter: 0,
+  refreshCounter: 1,
+  invalidRequests: [],
+}
+
+function plan(queue) {
+  return queue.length > 0 ? queue.shift() : null
+}
+
+function response(status, headers, body) {
+  return {
+    status,
+    headers,
+    headers_raw: Object.entries(headers).flatMap(([k, v]) => (Array.isArray(v) ? v.map((x) => [k, x]) : [[k, v]])),
+    body: Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body)),
+  }
+}
+
+function jsonRes(status, value) {
+  return response(status, { 'content-type': 'application/json' }, JSON.stringify(value))
+}
+
+/* ───────── DPoP / 请求头校验 ───────── */
+function decodeJwtPart(part) {
+  return JSON.parse(Buffer.from(part, 'base64url').toString('utf8'))
+}
+
+function verifyDpop(method, url, headers) {
+  const dpop = headers.dpop || headers.DPoP
+  if (!dpop) throw new Error(`缺少 DPoP 头：${method} ${url}`)
+  const parts = dpop.split('.')
+  if (parts.length !== 3) throw new Error('DPoP 格式错误')
+  const header = decodeJwtPart(parts[0])
+  const payload = decodeJwtPart(parts[1])
+  if (header.typ !== 'dpop+jwt' || header.alg !== 'ES256') throw new Error('DPoP 头部错误')
+  const jwk = header.jwk
+  if (!jwk || jwk.kty !== 'EC' || jwk.crv !== 'P-256' || jwk.x === undefined || jwk.y === undefined || jwk.d !== undefined) {
+    throw new Error('DPoP 公钥 JWK 错误')
+  }
+  const key = crypto.createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y }, format: 'jwk' })
+  const ok = crypto.verify('sha256', Buffer.from(parts[0] + '.' + parts[1]), { key, dsaEncoding: 'ieee-p1363' }, Buffer.from(parts[2], 'base64url'))
+  if (!ok) throw new Error('DPoP 签名校验失败')
+  if (payload.htm !== method.toUpperCase()) throw new Error('DPoP htm 不匹配')
+  if (payload.htu !== url) throw new Error(`DPoP htu 不匹配：${payload.htu} != ${url}`)
+  if (!Number.isFinite(payload.iat)) throw new Error('DPoP iat 缺失')
+  if (typeof payload.jti !== 'string' || !payload.jti) throw new Error('DPoP jti 缺失')
+  const auth = headers.authorization || headers.Authorization
+  if (auth) {
+    if (!auth.startsWith('DPoP ')) throw new Error('authorization 必须为 DPoP 方案')
+    const token = auth.slice(5)
+    if (payload.ath !== sha256b64url(token)) throw new Error('DPoP ath 与 access token 不匹配')
+  } else if (payload.ath !== undefined) {
+    throw new Error('无 access token 的请求不应带 ath')
+  }
+  return payload
+}
+
+function verifyClientHeaders(headers) {
+  const required = [
+    'user-agent', 'x-freecode-version', 'x-freecode-platform', 'x-freecode-architecture',
+    'x-freecode-device-label', 'x-freecode-timezone', 'x-freecode-installation', 'x-freecode-machine-identity',
+  ]
+  for (const name of required) {
+    if (!headers[name]) throw new Error(`缺少客户端请求头 ${name}`)
+  }
+  if (!String(headers['user-agent']).startsWith('FreeCode/')) throw new Error('user-agent 必须是 FreeCode/<version>')
+  if (headers['user-agent'] !== `FreeCode/${headers['x-freecode-version']}`) throw new Error('user-agent 与 x-freecode-version 不一致')
+  if (!['win32', 'darwin', 'linux'].includes(headers['x-freecode-platform'])) throw new Error('x-freecode-platform 无效')
+  if (!['x64', 'arm64', 'ia32'].includes(headers['x-freecode-architecture'])) throw new Error('x-freecode-architecture 无效')
+  if (!/^h1_[0-9a-f]{64}$/.test(headers['x-freecode-installation'])) throw new Error('x-freecode-installation 形态无效')
+  const raw = Buffer.from(headers['x-freecode-machine-identity'], 'base64url').toString('utf8')
+  const identity = JSON.parse(raw)
+  if (identity.v !== 1 || typeof identity.f !== 'string' || identity.f.length < 20) throw new Error('machineIdentity 指纹无效')
+  if (identity.q !== 'strong') throw new Error(`machineIdentity 质量必须为 strong，实际 ${identity.q}`)
+  if (!identity.c || typeof identity.c !== 'object' || typeof identity.c.os_machine !== 'string') throw new Error('machineIdentity 组件缺失')
+  return identity
+}
+
+function verifyHeaders(headers) {
+  return verifyClientHeaders(headers)
+}
+
+/* ───────── 路由 ───────── */
+function route(method, url, headers, body) {
+  if (url === 'https://auth.freecode.sh/api/auth/device/code' && method === 'POST') {
+    return routeDeviceCode(headers, body)
+  }
+  if (url === 'https://auth.freecode.sh/api/auth/oauth2/token' && method === 'POST') {
+    return routeToken(headers, body)
+  }
+  verifyHeaders(headers)
+  if (url === 'https://api.freecode.sh/api/auth/get-session' && method === 'GET') {
+    verifyDpop(method, url, headers)
+    return routeSession(headers)
+  }
+  if (url === 'https://api.freecode.sh/api/workspace/funded-models' && method === 'GET') {
+    verifyDpop(method, url, headers)
+    upstream.catalogRequests.push({ headers })
+    if (headers['x-freecode-desktop-funded-catalog'] !== '1') {
+      upstream.invalidRequests.push('catalog missing funded-catalog header')
+    }
+    const planned = plan(upstream.catalogPlan)
+    if (planned) return planned
+    return jsonRes(200, { models: [{ id: 'free', label: 'DeepSeek 4.1 Flash' }, { id: 'gemini-neon', label: 'Gemini Helium' }], defaultModel: 'free' })
+  }
+  if (url === 'https://api.freecode.sh/api/workspace/inference/v1/messages' && method === 'POST') {
+    verifyDpop(method, url, headers)
+    if (headers['x-freecode-surface'] !== 'desktop') upstream.invalidRequests.push('inference missing surface=desktop')
+    if (!headers['x-freecode-conversation']) upstream.invalidRequests.push('inference missing conversation id')
+    if (!/^\d+$/.test(headers['x-freecode-conversation-created-at'] || '')) upstream.invalidRequests.push('inference missing created-at')
+    const parsed = JSON.parse(body.toString('utf8'))
+    upstream.inferenceRequests.push({ headers, body: parsed })
+    const planned = plan(upstream.inferencePlan)
+    if (planned) return typeof planned === 'function' ? planned(parsed, headers) : planned
+    return anthropicSseResponse(parsed.model || 'free')
+  }
+  return jsonRes(404, { error: 'not_found', message: `未模拟的请求 ${method} ${url}` })
+}
+
+function routeDeviceCode(headers, body) {
+  verifyClientHeaders(headers)
+  if (headers.dpop || headers.authorization) upstream.invalidRequests.push('device/code 不应带 DPoP/authorization')
+  const payload = JSON.parse(body.toString('utf8'))
+  if (payload.client_id !== 'freecode-cli') throw new Error('device/code client_id 错误')
+  if (payload.scope !== 'openid profile email offline_access freecode:inference') throw new Error('device/code scope 错误')
+  if (payload.resource !== 'https://api.freecode.sh') throw new Error('device/code resource 错误')
+  upstream.deviceRequests.push({ headers, payload })
+  return jsonRes(200, {
+    device_code: 'dev_code_1',
+    user_code: 'ABCD-1234',
+    verification_uri: 'https://freecode.sh/activate',
+    verification_uri_complete: 'https://freecode.sh/activate?user_code=ABCD-1234',
+    expires_in: 900,
+    interval: 5,
+  })
+}
+
+function routeToken(headers, body) {
+  verifyHeaders(headers)
+  if (headers.authorization) upstream.invalidRequests.push('token 请求不应带 authorization')
+  const form = new URLSearchParams(body.toString('utf8'))
+  verifyDpop('POST', 'https://auth.freecode.sh/api/auth/oauth2/token', headers)
+  if (form.get('client_id') !== 'freecode-cli') throw new Error('token client_id 错误')
+  upstream.tokenRequests.push({ headers, form: Object.fromEntries(form) })
+  const grant = form.get('grant_type')
+  if (grant === 'urn:ietf:params:oauth:grant-type:device_code') {
+    if (form.get('device_code') !== 'dev_code_1') return jsonRes(400, { error: 'invalid_grant' })
+    const planned = plan(upstream.tokenPollPlan)
+    if (planned?.pending) return jsonRes(400, { error: 'authorization_pending', error_description: 'Authorization pending' })
+    return jsonRes(200, { access_token: 'at_1', refresh_token: 'rt_1', expires_in: 3600, token_type: 'DPoP' })
+  }
+  if (grant === 'refresh_token') {
+    const refresh = form.get('refresh_token')
+    const planned = plan(upstream.refreshPlan)
+    if (planned) return planned
+    if (!upstream.refreshTokens.has(refresh)) return jsonRes(400, { error: 'invalid_grant', error_description: 'refresh token rotated' })
+    upstream.refreshTokens.delete(refresh)
+    upstream.refreshCounter += 1
+    const nextAccess = `at_${upstream.refreshCounter}`
+    const nextRefresh = `rt_${upstream.refreshCounter}`
+    upstream.refreshTokens.add(nextRefresh)
+    upstream.accessTokens.add(nextAccess)
+    return jsonRes(200, { access_token: nextAccess, refresh_token: nextRefresh, expires_in: 3600, token_type: 'DPoP' })
+  }
+  return jsonRes(400, { error: 'unsupported_grant_type' })
+}
+
+function routeSession(headers) {
+  upstream.sessionRequests.push({ headers })
+  const planned = plan(upstream.sessionPlan)
+  if (planned) return planned
+  const auth = headers.authorization || headers.Authorization || ''
+  const token = auth.replace(/^DPoP\s+/, '')
+  if (!upstream.accessTokens.has(token)) return jsonRes(401, { error: 'unauthorized' })
+  return jsonRes(200, {
+    session: { clientType: 'cli' },
+    user: { id: 'user_1', name: 'Tester', email: 'tester@example.com' },
+  })
+}
+
+function anthropicSseResponse(model) {
+  const events = [
+    ['message_start', { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model, content: [], stop_reason: null, usage: { input_tokens: 12, output_tokens: 0 } } }],
+    ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
+    ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '你好' } }],
+    ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '，FreeCode！' } }],
+    ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+    ['content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_1', name: 'read_file', input: {} } }],
+    ['content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"path":' } }],
+    ['content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '"README.md"}' } }],
+    ['content_block_stop', { type: 'content_block_stop', index: 1 }],
+    ['message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 7 } }],
+    ['message_stop', { type: 'message_stop' }],
+  ]
+  let text = ''
+  for (const [name, data] of events) text += `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`
+  const buf = Buffer.from(text, 'utf8')
+  // 故意在任意字节边界切块，测试插件 SSE 解码器。
+  const pieces = [buf.subarray(0, 17), buf.subarray(17, 101), buf.subarray(101, 233), buf.subarray(233, 515), buf.subarray(515, 777), buf.subarray(777)]
+  return response(200, { 'content-type': 'text/event-stream; charset=utf-8' }, Buffer.concat(pieces))
+}
+
+/* ───────── WASM 宿主壳 ───────── */
+const pluginStates = new Map()
+let account = null
+let catalog = { models: [], meta: { remote: false, refreshed_at: 0 } }
+let settings = {}
+let stream = null
+let converter = null
+let pendingReply = null
+let hostCalls = []
+let memoryState = null
+
+function stateKey(scope) {
+  return scope === 'login' ? `login:${currentFlow}` : scope
+}
+
+function accountUpdate(params) {
+  if (!account) return { updated: false, revision: 0 }
+  if (JSON.stringify(params.expect) !== JSON.stringify(account.secret)) return { updated: false, revision: 0 }
+  account.secret = params.secret
+  account.public = params.public
+  return { updated: true, revision: 9 }
+}
+
+function openHttp(params) {
+  const method = String(params.method || 'GET').toUpperCase()
+  const url = String(params.url || '')
+  const headers = params.headers || {}
+  const body = params.body_resource !== undefined
+    ? Buffer.alloc(0)
+    : params.body !== undefined && params.body !== null
+      ? unb64(params.body)
+      : Buffer.alloc(0)
+  let res
+  try {
+    res = route(method, url, headers, body)
+  } catch (error) {
+    upstream.invalidRequests.push(`${method} ${url}: ${error.message}`)
+    res = jsonRes(500, { error: 'mock_route_error', message: error.message })
+  }
+  const id = `http_${++upstream.messageCounter}`
+  const chunks = []
+  const size = 53 // 故意切碎，覆盖 http.read 多次读取
+  for (let i = 0; i < res.body.length; i += size) chunks.push(res.body.subarray(i, i + size))
+  pluginStates.set(id, { ...res, chunks })
+  return { id, status: res.status, headers: res.headers, headers_raw: res.headers_raw }
+}
+
+function readHttp(params) {
+  const entry = pluginStates.get(params.id)
+  if (!entry) throw new Error('未知 http id')
+  if (entry.chunks.length === 0) return { done: true }
+  return { done: false, data: b64(entry.chunks.shift()) }
+}
+
+function openStream() {
+  return { id: `conv_${++upstream.messageCounter}`, model: '', buffer: '' }
+}
+
+function convertAnthropicEvents(streamState, dataText, finish) {
+  streamState.buffer += dataText
+  let out = ''
+  let index
+  let counter = 0
+  const emit = (obj) => { out += `data: ${JSON.stringify(obj)}\n\n` }
+  const chunk = (delta, finishReason = null) => ({
+    id: 'chatcmpl_mock',
+    object: 'chat.completion.chunk',
+    created: Math.floor(now / 1000),
+    model: streamState.model,
+    choices: [{ index: 0, delta, finish_reason: finishReason }],
+  })
+  const handleEvent = (block) => {
+    const dataLines = block.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart())
+    if (dataLines.length === 0) return
+    const raw = dataLines.join('\n').trim()
+    if (!raw) return
+    const event = JSON.parse(raw)
+    switch (event.type) {
+      case 'message_start':
+        break
+      case 'content_block_start':
+        if (event.content_block?.type === 'tool_use') {
+          emit(chunk({ tool_calls: [{ index: event.index, id: event.content_block.id, type: 'function', function: { name: event.content_block.name, arguments: '' } }] }))
+        }
+        break
+      case 'content_block_delta':
+        if (event.delta?.type === 'text_delta') emit(chunk({ content: event.delta.text }))
+        else if (event.delta?.type === 'input_json_delta') {
+          emit(chunk({ tool_calls: [{ index: event.index, function: { arguments: event.delta.partial_json } }] }))
+        }
+        break
+      case 'message_delta':
+        emit(chunk({}, event.delta?.stop_reason === 'tool_use' ? 'tool_calls' : event.delta?.stop_reason === 'max_tokens' ? 'length' : 'stop'))
+        break
+      default:
+        break
+    }
+  }
+  while ((index = streamState.buffer.indexOf('\n\n')) >= 0) {
+    const block = streamState.buffer.slice(0, index)
+    streamState.buffer = streamState.buffer.slice(index + 2)
+    handleEvent(block)
+    counter++
+  }
+  if (finish) {
+    if (streamState.buffer.trim()) {
+      handleEvent(streamState.buffer)
+      streamState.buffer = ''
+    }
+    out += 'data: [DONE]\n\n'
+  }
+  return out
+}
+
+function handleHost(method, params) {
+  hostCalls.push({ method, params })
+  switch (method) {
+    case 'clock.now':
+      return now
+    case 'clock.sleep':
+      now += params.milliseconds || 0
+      return null
+    case 'random.bytes':
+      return crypto.randomBytes(params.length).toString('base64')
+    case 'runtime.platform':
+      return 'mac'
+    case 'settings.get':
+      return settings[params.key] ?? null
+    case 'account.get':
+      if (!account) throw Object.assign(new Error('当前调用没有账号'), { code: 'bad_params' })
+      return account
+    case 'account.update':
+      return accountUpdate(params)
+    case 'lock.acquire':
+      return 'lock-1'
+    case 'lock.release':
+      return null
+    case 'catalog.get':
+      return catalog
+    case 'http.open':
+      return openHttp(params)
+    case 'http.read':
+      return readHttp(params)
+    case 'stream.head':
+      stream = { status: params.status, headers: params.headers || [], chunks: [] }
+      return true
+    case 'stream.chunk':
+      if (!stream) throw new Error('stream 未开始')
+      stream.chunks.push(unb64(params.data || ''))
+      return null
+    case 'state.get': {
+      const key = `${stateKey(params.scope)}:${params.key}`
+      const entry = pluginStates.get(key)
+      return entry
+        ? { revision: entry.revision, schema: entry.schema, value: entry.value, compatible: entry.schema === params.schema }
+        : { revision: 0, schema: params.schema, value: null, compatible: true }
+    }
+    case 'state.compare_exchange': {
+      const key = `${stateKey(params.scope)}:${params.key}`
+      const entry = pluginStates.get(key)
+      const revision = entry ? entry.revision : 0
+      if (revision !== params.revision) return { updated: false, revision }
+      const next = { revision: revision + 1, schema: params.schema, value: params.value }
+      pluginStates.set(key, next)
+      return { updated: true, revision: next.revision }
+    }
+    case 'protocol.request': {
+      const body = params.body || {}
+      const out = { ...body, model: params.model, stream: true }
+      if (out.max_tokens === undefined) out.max_tokens = 4096
+      if (params.protocol !== 'anthropic') throw new Error(`mock 只实现了 anthropic 转换，收到 ${params.protocol}`)
+      return out
+    }
+    case 'protocol.open':
+      converter = { ...openStream(), model: params.model || '' }
+      return { id: converter.id }
+    case 'protocol.push': {
+      if (!converter || converter.id !== params.id) throw new Error('协议转换句柄无效')
+      const text = unb64(params.data || '').toString('utf8')
+      const out = convertAnthropicEvents(converter, text, params.finish === true)
+      return { data: b64(Buffer.from(out, 'utf8')) }
+    }
+    case 'protocol.close':
+      converter = null
+      return null
+    default:
+      throw Object.assign(new Error(`未模拟的宿主方法 ${method}`), { code: 'unsupported' })
+  }
+}
+
+/* ───────── 实例化 ───────── */
+const wasmBytes = fs.readFileSync(wasmPath)
+const imports = {
+  agent2api: {
+    call(ptr, len) {
+      if (!memoryState) throw new Error('WASM 内存尚未就绪')
+      const text = Buffer.from(new Uint8Array(memoryState.buffer, ptr, len)).toString('utf8')
+      let frame
+      try {
+        frame = JSON.parse(text)
+      } catch {
+        frame = { method: '?', params: null }
+      }
+      let reply
+      try {
+        reply = { result: handleHost(frame.method, frame.params) }
+      } catch (error) {
+        reply = { error: { message: error?.message || String(error), code: error?.code } }
+      }
+      pendingReply = Buffer.from(JSON.stringify(reply))
+      return pendingReply.length
+    },
+    read(ptr, capacity) {
+      if (capacity < pendingReply.length) throw new Error('host_read 缓冲区不足')
+      new Uint8Array(memoryState.buffer, ptr, pendingReply.length).set(pendingReply)
+      return pendingReply.length
+    },
+  },
+}
+
+let instance
+try {
+  const result = await WebAssembly.instantiate(wasmBytes, imports)
+  instance = result.instance
+  memoryState = instance.exports.memory
+} catch (error) {
+  fail('WASM 实例化', String(error))
+  process.exit(1)
+}
+if (!memoryState) {
+  fail('WASM 导出 memory')
+  process.exit(1)
+}
+pass('WASM 实例化', `memory ${(memoryState.buffer.byteLength / 1024).toFixed(0)} KiB`)
+
+function callPlugin(method, params = {}) {
+  stream = null
+  hostCalls = []
+  const input = Buffer.from(JSON.stringify({ method, params }), 'utf8')
+  const inPtr = instance.exports.a2a_alloc(input.length)
+  new Uint8Array(memoryState.buffer, inPtr, input.length).set(input)
+  const ret = instance.exports.a2a_call(inPtr, input.length)
+  const packed = typeof ret === 'bigint' ? ret : BigInt(ret)
+  const length = Number(packed >> 32n)
+  const outPtr = Number(packed & 0xffffffffn)
+  const out = Buffer.from(new Uint8Array(memoryState.buffer, outPtr, length)).toString('utf8')
+  const frame = JSON.parse(out)
+  if (frame.error) return { ok: false, error: frame.error, hostCalls, stream }
+  return { ok: true, result: frame.result, hostCalls, stream }
+}
+
+function advance(ms) { now += ms }
+
+/* ───────── 测试用例 ───────── */
+console.log('\n[1] 元数据与登录方式')
+{
+  const r = callPlugin('init')
+  check(r.ok, 'init 成功', r.ok ? '' : JSON.stringify(r.error))
+  const meta = r.result?.[0]
+  eq(meta.id, 'freecode', 'provider.id = freecode')
+  eq(meta.capabilities.chat, true, 'capabilities.chat')
+  eq(meta.capabilities.refresh, true, 'capabilities.refresh')
+  eq(meta.capabilities.model_refresh, true, 'capabilities.model_refresh')
+  check(Array.isArray(meta.login_methods) && meta.login_methods.length >= 2, 'login_methods 声明 2 种')
+  check(meta.settings_schema?.fields?.some((f) => f.key === 'clientVersion'), 'settings_schema 含 clientVersion')
+  const ping = callPlugin('ping')
+  eq(ping.result, true, 'ping = true')
+  const info = callPlugin('provider.info')
+  eq(info.result.id, 'freecode', 'provider.info.id')
+  const methods = callPlugin('admin.action', { action: 'auth.methods', payload: { locale: 'zh-CN' } })
+  eq(methods.result.methods.length, 2, 'auth.methods 返回 2 个方式')
+  eq(methods.result.methods[0].type, 'oauth', '方式 0 为 oauth 设备码')
+  eq(methods.result.methods[1].type, 'api', '方式 1 为 api 导入')
+}
+
+console.log('\n[2] 设备码登录（login.start / login.poll）')
+let loginAccount
+{
+  const start = callPlugin('login.start', { flow: 'flow-1', payload: { methodIndex: 0, locale: 'zh-CN' } })
+  check(start.ok, 'login.start 成功', start.ok ? '' : JSON.stringify(start.error))
+  check(start.result?.url?.startsWith('https://freecode.sh/activate'), '返回授权页 URL', start.result?.url)
+  check(start.result?.instructions?.includes('ABCD-1234'), '说明包含 user_code')
+  eq(start.result?.poll_interval_ms, 5000, 'poll 间隔 5000ms')
+  eq(start.result?.allowed_hosts, ['freecode.sh', 'auth.freecode.sh'], 'allowed_hosts')
+  const deviceCall = start.hostCalls.find((c) => c.method === 'http.open')
+  check(deviceCall, '发起了设备码 HTTP 请求')
+  check(!deviceCall?.params?.headers?.dpop, '设备码请求不带 DPoP')
+
+  const early = callPlugin('login.poll', { flow: 'flow-1', payload: { locale: 'zh-CN' } })
+  eq(early.result?.state, 'pending', '未到轮询间隔时 pending')
+  check(!early.hostCalls.some((c) => c.method === 'http.open'), '未到间隔不发 token 请求')
+
+  advance(5000)
+  const pending = callPlugin('login.poll', { flow: 'flow-1', payload: { locale: 'zh-CN' } })
+  eq(pending.result?.state, 'pending', 'authorization_pending → pending')
+  advance(5000)
+  const done = callPlugin('login.poll', { flow: 'flow-1', payload: { locale: 'zh-CN' } })
+  check(done.ok, 'login.poll 完成', done.ok ? '' : JSON.stringify(done.error))
+  eq(done.result?.state, 'done', '状态 done')
+  loginAccount = done.result?.account
+  check(loginAccount?.secret?.accessToken === 'at_1', '拿到 access token')
+  check(loginAccount?.secret?.refreshToken === 'rt_1', '拿到 refresh token')
+  check(loginAccount?.secret?.dpopJwk?.kty === 'EC', '保存 DPoP 私钥 JWK')
+  check(loginAccount?.secret?.machineIdentity?.length > 40, '保存机器身份')
+  check(/^freecode:[0-9a-f]{32}$/.test(loginAccount?.identity || ''), '账号稳定身份绑定 DPoP 公钥', loginAccount?.identity)
+  eq(loginAccount?.public?.email, 'tester@example.com', 'get-session 读取到邮箱')
+  check(!JSON.stringify(loginAccount?.public || {}).includes('at_1'), 'public 视图不含 access token')
+  check(!JSON.stringify(loginAccount?.public || {}).includes('rt_1'), 'public 视图不含 refresh token')
+  const tokenCalls = done.hostCalls.filter((c) => c.method === 'http.open' && c.params.url.endsWith('/oauth2/token'))
+  check(tokenCalls.length === 1, 'login.poll 每次只兑换一次')
+  // 把账号放进宿主
+  account = { id: 'acc_1', provider: 'freecode', identity: loginAccount.identity, secret: loginAccount.secret, public: loginAccount.public, desktop: false, enabled: true }
+}
+
+console.log('\n[3] 账号视图 / 稳定身份 / token 续期')
+{
+  const view = callPlugin('account.view', { secret: account.secret })
+  check(view.ok, 'account.view 成功')
+  eq(view.result.email, 'tester@example.com', '视图邮箱')
+  check(!JSON.stringify(view.result).includes('at_1') && !JSON.stringify(view.result).includes('rt_1'), '视图不泄露令牌')
+  const ident = callPlugin('account.identity', { secret: account.secret })
+  eq(ident.result, account.identity, 'account.identity 稳定')
+
+  const ensure = callPlugin('token.ensure', {})
+  eq(ensure.result, 'at_1', 'token.ensure 返回有效 access token')
+  check(upstream.tokenRequests.filter((t) => t.form.grant_type === 'refresh_token').length === 0, '未过期时不续期')
+
+  const before = upstream.tokenRequests.length
+  const refreshed = callPlugin('token.refresh', {})
+  check(refreshed.ok, 'token.refresh 成功', refreshed.ok ? '' : JSON.stringify(refreshed.error))
+  eq(refreshed.result, 'at_2', '返回新的 access token')
+  eq(account.secret.refreshToken, 'rt_2', '轮换后的 refresh token 已 CAS 写回')
+  eq(upstream.tokenRequests.length, before + 1, '发出了一次 refresh 请求')
+  eq(refreshed.hostCalls.filter((c) => c.method === 'account.update').length >= 1, true, '刷新后写回账号')
+
+  const expiringFalse = callPlugin('token.expiring', { minLeadMs: 60000 })
+  eq(expiringFalse.result, false, 'token.expiring = false')
+  account.secret.expiresAt = now + 1000
+  const expiringTrue = callPlugin('token.expiring', { minLeadMs: 60000 })
+  eq(expiringTrue.result, true, '临期时 token.expiring = true')
+  const ensure2 = callPlugin('token.ensure', {})
+  eq(ensure2.result, 'at_3', '临期时 token.ensure 自动刷新')
+  eq(account.secret.refreshToken, 'rt_3', '自动刷新轮换 refresh token')
+}
+
+console.log('\n[4] 模型目录')
+{
+  catalog = { models: [], meta: { remote: false, refreshed_at: 0 } }
+  const empty = callPlugin('models.list', { account: 'acc_1' })
+  eq(empty.result.models.length, 0, '无缓存时返回空清单')
+  const refresh = callPlugin('models.refresh', { account: 'acc_1', force: true })
+  check(refresh.ok, 'models.refresh 成功', refresh.ok ? '' : JSON.stringify(refresh.error))
+  eq(refresh.result.refreshed, true, 'refreshed = true')
+  eq(refresh.result.count, 2, '目录 2 个模型')
+  eq(refresh.result.models[0].id, 'free', '模型 free')
+  eq(refresh.result.models[0].name, 'DeepSeek 4.1 Flash', '模型显示名')
+  eq(refresh.result.models[0].supportsToolCall, true, 'supportsToolCall')
+  const catalogCall = refresh.hostCalls.find((c) => c.method === 'http.open')
+  eq(catalogCall?.params?.headers?.['x-freecode-desktop-funded-catalog'], '1', '带 funded-catalog 头')
+  // 宿主保存目录；缓存命中的刷新不应再发 HTTP
+  catalog = { models: refresh.result.models, meta: refresh.result.meta }
+  const cachedList = callPlugin('models.list', { account: 'acc_1' })
+  eq(cachedList.result.models.length, 2, 'models.list 读缓存')
+  const cachedRefresh = callPlugin('models.refresh', { account: 'acc_1' })
+  eq(cachedRefresh.result.refreshed, false, '10 分钟内刷新命中缓存')
+  check(!cachedRefresh.hostCalls.some((c) => c.method === 'http.open'), '缓存命中不发 HTTP')
+  const forced = callPlugin('models.refresh', { account: 'acc_1', force: true })
+  eq(forced.result.refreshed, true, 'force 刷新重新拉取')
+}
+
+console.log('\n[5] 对话流式转发（文本 + 工具调用 + SSE 切块）')
+{
+  upstream.inferenceRequests.length = 0
+  const result = callPlugin('conversation', {
+    provider: 'freecode',
+    account: 'acc_1',
+    body: {
+      model: 'freecode/free',
+      stream: true,
+      messages: [{ role: 'user', content: '你好' }],
+      tools: [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }],
+    },
+    headers: { 'x-test': '1' },
+  })
+  check(result.ok, 'conversation 成功', result.ok ? '' : JSON.stringify(result.error))
+  const convCall = result.hostCalls.find((c) => c.method === 'protocol.request')
+  eq(convCall?.params?.protocol, 'anthropic', '宿主 protocol.request 目标为 anthropic')
+  eq(convCall?.params?.model, 'free', '剥离 freecode/ 前缀')
+  eq(convCall?.params?.body?.stream, true, '转换请求 stream=true')
+  const inf = upstream.inferenceRequests[0]
+  check(inf, '发起了上游推理请求')
+  eq(inf?.body?.model, 'free', '上游请求 model=free')
+  eq(inf?.body?.stream, true, '上游请求 stream=true')
+  eq(upstream.invalidRequests, [], '没有无效的请求头/DPoP')
+  const convOpen = result.hostCalls.find((c) => c.method === 'protocol.open')
+  eq(convOpen?.params?.protocol, 'anthropic', '响应转换器协议 anthropic')
+  eq(convOpen?.params?.model, 'free', '响应转换器模型 free')
+  check(result.stream, '开启了 stream.head')
+  eq(result.stream.status, 200, '流式状态 200')
+  const text = Buffer.concat(result.stream.chunks.map((c) => unb64(c))).toString('utf8')
+  const events = text.split('\n\n').map((block) => block.replace(/^data: /, '')).filter(Boolean)
+  check(events[events.length - 1] === '[DONE]', '最后以 [DONE] 结束')
+  const payloads = events.filter((e) => e !== '[DONE]').map((e) => JSON.parse(e))
+  const content = payloads.map((p) => p.choices?.[0]?.delta?.content || '').join('')
+  eq(content, '你好，FreeCode！', '流式文本拼接正确')
+  const toolCall = payloads.flatMap((p) => p.choices?.[0]?.delta?.tool_calls || []).find((t) => t.function?.name === 'read_file')
+  check(toolCall, '工具调用 name=read_file 已转发')
+  const args = payloads.flatMap((p) => p.choices?.[0]?.delta?.tool_calls || []).filter((t) => t.index === 1).map((t) => t.function?.arguments || '').join('')
+  eq(args, '{"path":"README.md"}', '工具调用参数增量拼接正确')
+  const finishes = payloads.map((p) => p.choices?.[0]?.finish_reason).filter(Boolean)
+  eq(finishes[finishes.length - 1], 'tool_calls', 'finish_reason=tool_calls')
+  eq(payloads.every((p) => p.model === 'freecode/free'), true, 'chunk model 回填客户端模型名')
+  // DPoP 校验在 route() 内执行，若失败会落入 invalidRequests
+  const dpopCalls = result.hostCalls.filter((c) => c.method === 'http.open')
+  check(dpopCalls.every((c) => c.params.headers.dpop?.split('.').length === 3), '请求均带 DPoP')
+}
+
+console.log('\n[6] 401 自动续期重试与 403 设备登记重试')
+{
+  const beforeRefresh = upstream.refreshCounter
+  const beforeSessions = upstream.sessionRequests.length
+  upstream.inferencePlan.push(
+    jsonRes(401, { error: 'unauthorized' }),
+    () => anthropicSseResponse('free'),
+  )
+  const retried = callPlugin('conversation', {
+    provider: 'freecode',
+    account: 'acc_1',
+    body: { model: 'free', stream: true, messages: [{ role: 'user', content: '401 retry' }] },
+  })
+  check(retried.ok, '401 后刷新并重试成功', retried.ok ? '' : JSON.stringify(retried.error))
+  check(upstream.refreshCounter === beforeRefresh + 1, '401 触发一次 refresh')
+  check(account.secret.accessToken.startsWith('at_'), '写回新 access token')
+  const text = Buffer.concat(retried.stream.chunks.map((c) => unb64(c))).toString('utf8')
+  check(text.includes('FreeCode'), '重试后的回答已转发')
+
+  const sessionsBefore403 = upstream.sessionRequests.length
+  upstream.inferencePlan.push(
+    jsonRes(403, { code: 'device_verification_required', message: 'device not registered' }),
+    () => anthropicSseResponse('free'),
+  )
+  const registered = callPlugin('conversation', {
+    provider: 'freecode',
+    account: 'acc_1',
+    body: { model: 'free', stream: true, messages: [{ role: 'user', content: '403 retry' }] },
+  })
+  check(registered.ok, '403 device_verification_required 登记设备后重试成功', registered.ok ? '' : JSON.stringify(registered.error))
+  check(upstream.sessionRequests.length > sessionsBefore403, '403 触发 get-session 设备登记')
+  check(upstream.sessionRequests.length > beforeSessions, 'get-session 被调用')
+}
+
+console.log('\n[7] 上游 JSON 非流式回退与错误语义')
+{
+  const jsonResp = jsonRes(200, {
+    id: 'msg_json',
+    type: 'message',
+    role: 'assistant',
+    model: 'free',
+    content: [{ type: 'text', text: '整段回答' }, { type: 'tool_use', id: 'toolu_j', name: 'lookup', input: { q: 'x' } }],
+    stop_reason: 'tool_use',
+    usage: { input_tokens: 5, output_tokens: 3 },
+  })
+  upstream.inferencePlan.push(jsonResp)
+  const result = callPlugin('conversation', {
+    provider: 'freecode',
+    account: 'acc_1',
+    body: { model: 'free', stream: true, messages: [{ role: 'user', content: 'json fallback' }] },
+  })
+  check(result.ok, 'JSON 响应转换成功', result.ok ? '' : JSON.stringify(result.error))
+  const text = Buffer.concat(result.stream.chunks.map((c) => unb64(c))).toString('utf8')
+  check(text.includes('整段回答') && text.includes('toolu_j') && text.includes('[DONE]'), 'JSON 回退输出文本/工具/[DONE]')
+
+  upstream.inferencePlan.push(jsonRes(409, { error: { code: 'client_update_required', message: 'old client' } }))
+  const refused = callPlugin('conversation', {
+    provider: 'freecode',
+    account: 'acc_1',
+    body: { model: 'free', stream: true, messages: [{ role: 'user', content: 'version' }] },
+  })
+  check(!refused.ok, '409 client_update_required 返回错误')
+  eq(refused.error?.code, 'client_update_required', '错误码 client_update_required')
+  check(String(refused.error?.message).includes('客户端版本号'), '错误提示引导修改版本号设置')
+
+  // 修改设置中的 clientVersion 后请求头应使用新版本
+  settings = { clientVersion: '0.1.0-rc.9999' }
+  upstream.inferenceRequests.length = 0
+  upstream.inferencePlan.push(() => anthropicSseResponse('free'))
+  const withVersion = callPlugin('conversation', {
+    provider: 'freecode',
+    account: 'acc_1',
+    body: { model: 'free', stream: true, messages: [{ role: 'user', content: 'ver' }] },
+  })
+  check(withVersion.ok, '自定义 clientVersion 请求成功')
+  eq(upstream.inferenceRequests[0]?.headers?.['x-freecode-version'], '0.1.0-rc.9999', 'x-freecode-version 使用设置值')
+  settings = {}
+}
+
+console.log('\n[8] 凭据 JSON 导入（account.normalize）与取消登录')
+{
+  const credential = JSON.stringify({ refreshToken: account.secret.refreshToken, dpopJwk: account.secret.dpopJwk })
+  const normalized = callPlugin('account.normalize', {
+    source: { kind: 'manual', payload: { methodIndex: 1, inputs: { credentialJson: credential } } },
+  })
+  check(normalized.ok, 'account.normalize 导入成功', normalized.ok ? '' : JSON.stringify(normalized.error))
+  check(normalized.result?.secret?.accessToken?.startsWith('at_'), '导入后换取新 access token')
+  check(normalized.result?.secret?.refreshToken !== account.secret.refreshToken, '导入刷新并轮换 refresh token')
+  eq(normalized.result?.identity, account.identity, '导入后稳定身份不变（绑定 DPoP 公钥）')
+  eq(normalized.result?.public?.email, 'tester@example.com', '导入后读取账号邮箱')
+  // 导入会轮换 refresh token，宿主账号同步到最新（测试里更新 account）
+  account.secret = normalized.result.secret
+
+  const cancelStart = callPlugin('login.start', { flow: 'flow-2', payload: { methodIndex: 0, locale: 'en' } })
+  currentFlow = 'flow-2'
+  check(cancelStart.ok, '第二个登录流程启动')
+  const cancel = callPlugin('login.cancel', {})
+  check(cancel.ok, 'login.cancel 成功')
+  const afterCancel = callPlugin('login.poll', { flow: 'flow-2', payload: { locale: 'en' } })
+  eq(afterCancel.result?.state, 'failed', '取消后 poll 返回 failed')
+}
+
+console.log('\n[9] 错误输入与安全边界')
+{
+  const badModel = callPlugin('conversation', { provider: 'freecode', account: 'acc_1', body: { model: 'free\nbad', messages: [] } })
+  check(!badModel.ok && badModel.error?.status === 400, '非法模型名返回 400')
+  const badImport = callPlugin('account.normalize', { source: { kind: 'manual', payload: { methodIndex: 1, credentialJson: '{"refreshToken":"x"}' } } })
+  check(!badImport.ok, '缺少 dpopJwk 的导入被拒绝')
+  const badToken = callPlugin('account.normalize', { source: { kind: 'manual', payload: { methodIndex: 1, credentialJson: JSON.stringify({ refreshToken: 'bogus', dpopJwk: account.secret.dpopJwk }) } } })
+  check(!badToken.ok, '无效 refresh token 导入被拒绝')
+  eq(upstream.invalidRequests, [], '整个测试期间无非法上游请求')
+}
+
+console.log('')
+if (failed > 0) {
+  console.error(`✗ ${failed} 项测试失败`)
+  process.exit(1)
+}
+console.log(`✓ 全部测试通过（${hostCalls.length} 次最后调用宿主交互）`)
