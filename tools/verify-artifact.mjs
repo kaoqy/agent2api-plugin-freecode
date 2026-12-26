@@ -26,7 +26,7 @@ const zipSize = fs.statSync(zipPath).size
 check(zipSize <= 24 * 1024 * 1024, 'ZIP ≤ 24 MiB', `${zipSize} bytes`)
 
 const listing = execFileSync('unzip', ['-Z1', zipPath], { encoding: 'utf8' }).trim().split(/\r?\n/)
-const expected = new Set(['pack.json', 'wasm.json', wasmName])
+const expected = new Set(['pack.json', 'wasm.json', wasmName, 'LICENSE'])
 for (const entry of listing) {
   if (entry.endsWith('/')) continue
   if (entry.startsWith('assets/')) continue
