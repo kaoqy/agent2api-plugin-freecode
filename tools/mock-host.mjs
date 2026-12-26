@@ -248,6 +248,42 @@ function anthropicSseResponse(model) {
   return response(200, { 'content-type': 'text/event-stream; charset=utf-8' }, Buffer.concat(pieces))
 }
 
+/* ───────── 宿主设置 schema 校验（与 Agent2API provider_settings/schema.rs 对齐） ───────── */
+function validateSettingsSchema(schema) {
+  if (!schema || schema.version !== 1) throw new Error('设置 schema.version 必须为 1')
+  if (typeof schema.title !== 'string' || !schema.title.trim()) throw new Error('设置 schema.title 不能为空')
+  if (!Array.isArray(schema.fields) || schema.fields.length === 0 || schema.fields.length > 64) throw new Error('设置 fields 数量无效')
+  const keys = new Set()
+  for (const field of schema.fields) {
+    const normalized = String(field.key || '').toLowerCase().replace(/[_.-]/g, '')
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(field.key || '') || keys.has(field.key)) throw new Error(`设置字段 key 无效或重复：${field.key}`)
+    keys.add(field.key)
+    if (['token', 'secret', 'password', 'cookie', 'authorization', 'apikey', 'credential'].some((w) => normalized.includes(w))) {
+      throw new Error(`设置字段 key 不能像凭据：${field.key}`)
+    }
+    if (typeof field.label !== 'string' || !field.label.trim()) throw new Error(`设置字段 label 无效：${field.key}`)
+    if (!['string', 'number', 'boolean', 'select', 'upstream_version'].includes(field.type)) {
+      throw new Error(`设置字段 type 无效：${field.key} = ${field.type}`)
+    }
+    if (field.type !== 'string' && (field.trim || field.empty_is_default || field.min_length != null || field.max_length != null || field.pattern != null)) {
+      throw new Error(`非 string 字段不能声明文本限制：${field.key}`)
+    }
+    if (field.type === 'string') {
+      let value = field.default
+      if (typeof value !== 'string') throw new Error(`string 字段 default 必须是字符串：${field.key}`)
+      value = field.trim ? value.trim() : value
+      if (value === '' && field.empty_is_default) value = null
+      if (value !== null) {
+        if (field.min_length != null && value.length < field.min_length) throw new Error(`default 长度不足：${field.key}`)
+        if (field.max_length != null && value.length > field.max_length) throw new Error(`default 长度超限：${field.key}`)
+        if (field.pattern && !new RegExp(field.pattern).test(value)) throw new Error(`default 不符合 pattern：${field.key}`)
+      }
+      if (value !== field.default) throw new Error(`string 字段 default 不是规范值：${field.key}`)
+    }
+  }
+  return true
+}
+
 /* ───────── WASM 宿主壳 ───────── */
 const pluginStates = new Map()
 let account = null
@@ -513,6 +549,8 @@ console.log('\n[1] 元数据与登录方式')
   eq(meta.capabilities.model_refresh, true, 'capabilities.model_refresh')
   check(Array.isArray(meta.login_methods) && meta.login_methods.length >= 2, 'login_methods 声明 2 种')
   check(meta.settings_schema?.fields?.some((f) => f.key === 'clientVersion'), 'settings_schema 含 clientVersion')
+  try { validateSettingsSchema(meta.settings_schema); pass('settings_schema 通过宿主字段校验') }
+  catch (error) { fail('settings_schema 通过宿主字段校验', error.message) }
   const ping = callPlugin('ping')
   eq(ping.result, true, 'ping = true')
   const info = callPlugin('provider.info')
