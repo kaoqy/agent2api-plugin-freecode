@@ -69,10 +69,6 @@ pub fn account_identity(secret: &Value) -> Result<String> {
     Ok(format!("freecode:{}", &digest[..32]))
 }
 
-pub fn identity_for(secret: &Value) -> Result<String> {
-    account_identity(secret)
-}
-
 pub fn tail(text_value: &str, count: usize) -> String {
     let chars: Vec<char> = text_value.chars().collect();
     chars[chars.len().saturating_sub(count)..].iter().collect()
@@ -131,6 +127,22 @@ pub fn mark_relogin(secret: &Value, reason: &str) {
 
 /// 从导入的 JSON 中提取凭据材料。
 fn flattened(payload: &Value) -> Value {
+    // 兼容 FreeCode2API 网关的 state.json：{"accounts":[{refreshToken,dpopJwk,...}]}
+    // 以及账号数组本身。
+    if let Some(first) = payload.as_array().and_then(|items| items.first()) {
+        if first.is_object() {
+            return flattened(first);
+        }
+    }
+    if let Some(first) = payload
+        .get("accounts")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+    {
+        if first.is_object() {
+            return flattened(first);
+        }
+    }
     if let Some(secret) = payload.get("secret").filter(|value| value.is_object()) {
         return secret.clone();
     }
@@ -163,13 +175,17 @@ fn import_payload(params: &Value) -> Result<Value> {
                     return Err(Error::http(400, "FreeCode 登录方式已变化，请重新选择"));
                 }
             }
-            if let Some(raw) = payload.get("credentialJson").and_then(Value::as_str) {
+            // 宿主把声明式表单字段放在 payload.inputs 里，先解包再读取 credentialJson。
+            let inputs = payload
+                .get("inputs")
+                .filter(|value| value.is_object())
+                .unwrap_or(payload);
+            if let Some(raw) = inputs.get("credentialJson").and_then(Value::as_str) {
                 return parse_json_text(raw);
             }
-            if let Some(raw) = payload.get("credentialText").and_then(Value::as_str) {
+            if let Some(raw) = inputs.get("credentialText").and_then(Value::as_str) {
                 return parse_json_text(raw);
             }
-            let inputs = payload.get("inputs").filter(|value| value.is_object()).unwrap_or(payload);
             if let Some(raw) = inputs.as_str() {
                 return parse_json_text(raw);
             }
@@ -180,10 +196,16 @@ fn import_payload(params: &Value) -> Result<Value> {
         }
         Some("file_text") => {
             let raw = source["content"].as_str().unwrap_or("");
+            if raw.len() > 512 * 1024 {
+                return Err(Error::http(400, "FreeCode 凭据文件超过大小限制"));
+            }
             parse_json_text(raw)
         }
         Some("file_base64") => {
             let raw = source["content"].as_str().unwrap_or("");
+            if raw.len() > 768 * 1024 {
+                return Err(Error::http(400, "FreeCode 凭据文件超过大小限制"));
+            }
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(raw)
                 .map_err(|_| Error::http(400, "FreeCode 凭据文件不是有效 base64"))?;
@@ -196,17 +218,41 @@ fn import_payload(params: &Value) -> Result<Value> {
 }
 
 fn extract_identity(payload: &Value) -> Result<Value> {
-    let candidate = json!({
-        "deviceSalt": text(payload, &["deviceSalt", "device_salt"]),
-        "installId": text(payload, &["installId", "install_id"]),
-        "timezone": text(payload, &["timezone"]),
-        "platform": text(payload, &["platform"]),
-        "arch": text(payload, &["arch"]),
-        "deviceLabel": text(payload, &["deviceLabel", "device_label"]),
-        "fingerprint": text(payload, &["fingerprint"]),
-        "quality": text(payload, &["quality"]),
-        "machineIdentity": text(payload, &["machineIdentity", "machine_identity"])
+    let source = payload
+        .get("profile")
+        .filter(|value| value.is_object())
+        .unwrap_or(payload);
+    let mut candidate = json!({
+        "deviceSalt": text(source, &["deviceSalt", "device_salt"]),
+        "installId": text(source, &["installId", "install_id"]),
+        "timezone": text(source, &["timezone"]),
+        "platform": text(source, &["platform"]),
+        "arch": text(source, &["arch"]),
+        "deviceLabel": text(source, &["deviceLabel", "device_label"]),
+        "fingerprint": text(source, &["fingerprint"]),
+        "quality": text(source, &["quality"]),
+        "machineIdentity": text(source, &["machineIdentity", "machine_identity"])
     });
+    if source != payload {
+        for key in [
+            "deviceSalt",
+            "installId",
+            "timezone",
+            "platform",
+            "arch",
+            "deviceLabel",
+            "fingerprint",
+            "quality",
+            "machineIdentity",
+        ] {
+            if text(&candidate, &[key]).is_empty() {
+                let fallback = text(payload, &[key]);
+                if !fallback.is_empty() {
+                    candidate[key] = json!(fallback);
+                }
+            }
+        }
+    }
     if identity::usable(&candidate) {
         let mut identity = candidate;
         if text(&identity, &["timezone"]).is_empty() {
@@ -228,6 +274,8 @@ pub fn normalize(params: &Value) -> Result<Value> {
     let jwk_value = payload
         .get("dpopJwk")
         .or_else(|| payload.get("dpop_jwk"))
+        .or_else(|| payload.get("dpopPrivateJwk"))
+        .or_else(|| payload.get("dpop_private_jwk"))
         .or_else(|| payload.get("jwk"))
         .or_else(|| payload.get("dpopKeyPair").filter(|value| value.is_object()))
         .or_else(|| {
@@ -286,4 +334,8 @@ pub fn ensure_identity(secret: &mut Value) -> Result<()> {
     let generated = identity::generate()?;
     identity::copy_fields(secret, &generated);
     Ok(())
+}
+
+pub fn error_for_missing() -> Error {
+    Error::http(401, "FreeCode 账号登录已失效，请重新登录")
 }
