@@ -144,7 +144,8 @@ impl Output {
             sdk::stream_head(200)?;
             self.started = true;
         }
-        for event in self.pending.drain(..) {
+        let pending = std::mem::take(&mut self.pending);
+        for event in pending {
             self.push_event(&event);
         }
         self.pending_bytes = 0;
