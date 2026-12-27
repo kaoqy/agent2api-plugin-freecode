@@ -33,6 +33,170 @@ pub fn strip_model(raw: &str) -> String {
         .to_string()
 }
 
+fn number_value(value: &Value) -> Option<Value> {
+    if let Some(number) = value.as_i64() {
+        return Some(json!(number));
+    }
+    if let Some(number) = value.as_u64() {
+        return i64::try_from(number).ok().map(|number| json!(number));
+    }
+    if let Some(number) = value.as_f64().filter(|number| number.is_finite()) {
+        return Some(json!(number as i64));
+    }
+    value
+        .as_str()
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .map(|number| json!(number))
+}
+
+fn first_number(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<Value> {
+    keys.iter()
+        .find_map(|key| object.get(*key).and_then(number_value))
+}
+
+/// 把上游 usage 的别名（camelCase / 短名）归一成 Anthropic 规范字段，
+/// 让宿主的 Anthropic→OpenAI 转换器能正确读出缓存命中/写入 token。
+fn normalize_usage(usage: &mut Value) {
+    let Some(object) = usage.as_object_mut() else {
+        return;
+    };
+    if !object.contains_key("input_tokens") {
+        if let Some(value) = first_number(object, &["input"]) {
+            object.insert("input_tokens".into(), value);
+        }
+    }
+    if !object.contains_key("output_tokens") {
+        if let Some(value) = first_number(object, &["output"]) {
+            object.insert("output_tokens".into(), value);
+        }
+    }
+    if !object.contains_key("cache_read_input_tokens") {
+        if let Some(value) = first_number(
+            object,
+            &[
+                "cacheRead",
+                "cache_read",
+                "cacheReadInputTokens",
+                "cache_read_tokens",
+                "cached_tokens",
+                "cached_input_tokens",
+                "prompt_cache_hit_tokens",
+            ],
+        ) {
+            object.insert("cache_read_input_tokens".into(), value);
+        }
+    }
+    if !object.contains_key("cache_creation_input_tokens") {
+        if let Some(value) = first_number(
+            object,
+            &[
+                "cacheWrite",
+                "cache_write",
+                "cacheWriteInputTokens",
+                "cache_creation_tokens",
+                "cache_write_tokens",
+            ],
+        ) {
+            object.insert("cache_creation_input_tokens".into(), value);
+        }
+    }
+}
+
+fn normalize_usage_event(event: &mut Value) {
+    if let Some(usage) = event.get_mut("usage") {
+        normalize_usage(usage);
+    }
+    if let Some(message) = event.get_mut("message") {
+        if let Some(usage) = message.get_mut("usage") {
+            normalize_usage(usage);
+        }
+    }
+}
+
+fn has_cache_control(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => {
+            if object.get("cache_control").is_some_and(Value::is_object) {
+                return true;
+            }
+            object.values().any(has_cache_control)
+        }
+        Value::Array(items) => items.iter().any(has_cache_control),
+        _ => false,
+    }
+}
+
+/// 客户端没有显式给 cache_control 断点时，给长上下文的稳定前缀补上断点，
+/// 让上游真正返回 cache_read_input_tokens（否则全部按未缓存输入计费）。
+fn ensure_cache_control(body: &mut Value) {
+    if has_cache_control(body) {
+        return;
+    }
+    let size = serde_json::to_string(body).map(|text| text.len()).unwrap_or(0);
+    if size < 4096 {
+        return;
+    }
+    let cache = json!({ "type": "ephemeral" });
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    if let Some(system) = object.get_mut("system") {
+        match system {
+            Value::String(text) if !text.is_empty() => {
+                let text = text.clone();
+                *system = json!([{ "type": "text", "text": text, "cache_control": cache }]);
+            }
+            Value::Array(blocks) => {
+                if let Some(last) = blocks
+                    .iter_mut()
+                    .rev()
+                    .find(|block| block.is_object() && block.get("cache_control").is_none())
+                {
+                    last["cache_control"] = cache.clone();
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(tools) = object.get_mut("tools").and_then(Value::as_array_mut) {
+        if let Some(last) = tools
+            .iter_mut()
+            .rev()
+            .find(|tool| tool.is_object() && tool.get("cache_control").is_none())
+        {
+            last["cache_control"] = cache.clone();
+        }
+    }
+    if let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) {
+        if let Some(message) = messages
+            .iter_mut()
+            .rev()
+            .find(|message| message["role"].as_str() == Some("user"))
+        {
+            match message.get_mut("content") {
+                Some(Value::String(text)) if !text.is_empty() => {
+                    let text = text.clone();
+                    message["content"] = json!([{ "type": "text", "text": text, "cache_control": cache }]);
+                }
+                Some(Value::Array(blocks)) => {
+                    if let Some(last) = blocks.iter_mut().rev().find(|block| {
+                        block.is_object()
+                            && matches!(
+                                block["type"].as_str(),
+                                Some("text" | "tool_result" | "image" | "document")
+                            )
+                    }) {
+                        if last.get("cache_control").is_none() {
+                            last["cache_control"] = cache;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fn retry_after_ms(headers: &Value) -> Option<i64> {
     let raw = headers["retry-after"]
         .as_str()
@@ -331,8 +495,15 @@ fn emit_message_json(value: &Value, model: &str, version: &str) -> Result<()> {
             _ => {}
         }
     }
-    let input_tokens = value["usage"]["input_tokens"].as_i64().unwrap_or(0);
-    let output_tokens = value["usage"]["output_tokens"].as_i64().unwrap_or(0);
+    let mut usage = value["usage"].clone();
+    normalize_usage(&mut usage);
+    let input_tokens = usage["input_tokens"].as_i64().unwrap_or(0);
+    let output_tokens = usage["output_tokens"].as_i64().unwrap_or(0);
+    let cache_read = usage["cache_read_input_tokens"].as_i64().unwrap_or(0);
+    let cache_creation = usage["cache_creation_input_tokens"].as_i64().unwrap_or(0);
+    let prompt_tokens = input_tokens
+        .saturating_add(cache_read)
+        .saturating_add(cache_creation);
     let mut delta = json!({ "role": "assistant", "content": content });
     if !reasoning.is_empty() {
         delta["reasoning_content"] = json!(reasoning);
@@ -351,9 +522,11 @@ fn emit_message_json(value: &Value, model: &str, version: &str) -> Result<()> {
             "finish_reason": finish_reason(value["stop_reason"].as_str().unwrap_or("end_turn"))
         }],
         "usage": {
-            "prompt_tokens": input_tokens,
+            "prompt_tokens": prompt_tokens,
             "completion_tokens": output_tokens,
-            "total_tokens": input_tokens + output_tokens
+            "total_tokens": prompt_tokens.saturating_add(output_tokens),
+            "prompt_tokens_details": { "cached_tokens": cache_read },
+            "cache_creation_input_tokens": cache_creation
         }
     });
     sdk::stream_head(200)?;
@@ -389,6 +562,7 @@ pub fn forward(mut params: Value) -> Result<()> {
         .ok_or_else(|| Error::http(502, "FreeCode 协议转换未返回有效请求体"))?;
     object.insert("stream".to_string(), json!(true));
     object.insert("model".to_string(), json!(wire_model));
+    ensure_cache_control(&mut body);
 
     let conversation = conversation_for(
         &json!({ "session": session, "account": account_id }),
@@ -460,7 +634,7 @@ pub fn forward(mut params: Value) -> Result<()> {
                 if trimmed.is_empty() || trimmed == "[DONE]" {
                     continue;
                 }
-                let event: Value = serde_json::from_str(trimmed)
+                let mut event: Value = serde_json::from_str(trimmed)
                     .map_err(|_| Error::http(502, "FreeCode 上游 Anthropic 事件不是有效 JSON"))?;
                 if event["type"] == "error"
                     || event.get("error").is_some_and(|error| !error.is_null())
@@ -470,8 +644,11 @@ pub fn forward(mut params: Value) -> Result<()> {
                 if event["type"] == "message_stop" {
                     upstream_complete = true;
                 }
+                normalize_usage_event(&mut event);
+                let event_text = serde_json::to_string(&event)
+                    .map_err(|_| Error::http(502, "FreeCode 上游事件序列化失败"))?;
                 batch.push_str("data: ");
-                batch.push_str(trimmed);
+                batch.push_str(&event_text);
                 batch.push_str("\n\n");
             }
             if !batch.is_empty() {
