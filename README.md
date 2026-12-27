@@ -30,7 +30,7 @@
 ## 性能与并发（v0.1.3）
 
 - **账号配额查询（v0.1.7）**：支持 `usage.query`（开启 `capabilities.usage` 与 `account_features.usage`），直接读取与官网 `https://freecode.sh/account/usage` 页面相同的接口（`GET /api/workspace/usage` + `GET /api/workspace/funded-models?launches=1`，Bearer + DPoP）：
-  - 每日共享额度（DeepSeek 4.1 Flash 12-14 与 Muse Ember 1.1）剩余百分比与重置时间；若 Ember 处于 `freeForNewChatsUntil` 限时无限新会话推广期，标题自动只含 DeepSeek 并单列 Ember「不限」窗口；
+  - 每日共享额度（DeepSeek 4.1 Flash 12-14 与 Muse Ember 1.1）剩余百分比与重置时间；若 Ember 处于 `freeForNewChatsUntil` 限时无限新会话推广期，标题自动只含 DeepSeek 并单列 Ember「不限」窗口；地区受限时（`availabilityNotice: ember_region_unavailable`，上游只返回基础模型）不伪造 Ember/Gemini，并在 `warnings` 提示配置非香港代理；
   - Gemini Helium 周推广额度（`promotion`）与 Astra 一次性额度（`astraPromotion`）各自独立展示；
   - 近 30 天 Token 总量、消息条数与活跃天数；
   - 同时返回 `windows`、`quotaSources`、`wallets` 与 `available`/`unit:"%"`，桌面端、移动端账号余额列及限额选路均可读取。
