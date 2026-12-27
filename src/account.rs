@@ -52,7 +52,7 @@ pub fn jwk(secret: &Value) -> Result<Jwk> {
         .or_else(|| secret.get("dpop_jwk"))
         .or_else(|| secret.get("jwk"))
         .ok_or_else(|| Error::http(400, "FreeCode 账号缺少 DPoP 私钥，请重新登录或重新导入凭据"))?;
-    Jwk::from_value(value)
+    Jwk::from_trusted_value(value)
 }
 
 pub fn machine_identity(secret: &Value) -> Result<String> {
@@ -67,6 +67,10 @@ pub fn account_identity(secret: &Value) -> Result<String> {
     let key = jwk(secret)?;
     let digest = sha256_hex(&format!("{}.{}", key.x, key.y));
     Ok(format!("freecode:{}", &digest[..32]))
+}
+
+pub fn identity_for(secret: &Value) -> Result<String> {
+    account_identity(secret)
 }
 
 pub fn tail(text_value: &str, count: usize) -> String {
@@ -222,7 +226,7 @@ fn extract_identity(payload: &Value) -> Result<Value> {
         .get("profile")
         .filter(|value| value.is_object())
         .unwrap_or(payload);
-    let mut candidate = json!({
+    let candidate = json!({
         "deviceSalt": text(source, &["deviceSalt", "device_salt"]),
         "installId": text(source, &["installId", "install_id"]),
         "timezone": text(source, &["timezone"]),
@@ -233,6 +237,7 @@ fn extract_identity(payload: &Value) -> Result<Value> {
         "quality": text(source, &["quality"]),
         "machineIdentity": text(source, &["machineIdentity", "machine_identity"])
     });
+    let mut candidate = candidate;
     if source != payload {
         for key in [
             "deviceSalt",
