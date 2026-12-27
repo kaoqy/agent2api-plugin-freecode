@@ -27,7 +27,7 @@
 
 ## 性能与并发（v0.1.3）
 
-- **会话复用**：优先使用宿主传入的 `session`（来自 `x-session-id`、`prompt_cache_key`、Claude Code `metadata.user_id` 等）派生稳定的 `x-freecode-conversation` 与 `x-freecode-conversation-created-at`；客户端没有会话标识时回退到每账号默认会话。上游会话级前缀缓存可显著降低首字延迟。
+- **会话复用**：优先使用宿主传入的 `session`（来自 `x-session-id`、`prompt_cache_key`、Claude Code `metadata.user_id` 等）派生稳定的 `x-freecode-conversation` 与 `x-freecode-conversation-created-at`；客户端没有会话标识时按首条用户消息哈希区分对话（v0.1.4），再退回每账号默认会话，避免多个对话共用同一个 conversation id 导致前缀缓存互相覆盖。上游会话级前缀缓存可显著降低首字延迟。
 - **每账号 4 路并发**：freecode 上游同一账号同时最多 4 个在途 run（超出返回 429 `All runs are busy`，`Retry-After: 5`）。插件用账号级租约队列把超出请求在插件内排队（4 个槽位、租约 180 秒自动过期），并对 `All runs are busy` 按 `Retry-After` 自动重试最多 3 次。
 - **批量转换**：同一次 `http.read` 内的多个 Anthropic SSE 事件合并为一次 `protocol.push`，转换后的多个 OpenAI chunk 合并为一次 `stream.chunk`，减少宿主往返。
 - **限流处理**：解析 429 的 `Retry-After` 写入 `Error.reset_at`，供宿主冷却/切换账号；普通速率限制不在插件内阻塞。
@@ -38,6 +38,11 @@
 - 每次新建会话：响应头约 1.6–2.1 秒、首内容约 1.9–2.1 秒；
 - 复用同一会话：响应头约 1.0–1.1 秒、首内容约 1.1–1.5 秒；
 - 同一账号 8 个并发直连上游：4 个 200 + 4 个 429 `All runs are busy`；v0.1.3 由插件并发闸门排队后依次执行。
+
+### 首字慢的排查提示
+
+- 如果日志中「输入 4.5 万 + 输出 1.1k」的请求首字约 9.6 秒，而「输入 4.5 万 + 输出 4.3k」的请求首字 35–40 秒、且总耗时几乎等于首字，通常是上游在隐藏思考阶段生成了大量 token（模型显示 `free (max)` 即最高思考档），而不是缓存或连接问题；降低 reasoning effort 档位通常能显著改善首字。
+- 缓存只影响输入 prefill；同一对话应保持相同 conversation id。可点开请求日志查看「首响 / 首字」拆分：首响很早但首字很晚，说明时间花在上游生成而不是连接或缓存。
 
 ## 安装
 
