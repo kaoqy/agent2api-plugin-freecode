@@ -72,6 +72,7 @@ fn metadata() -> Value {
         vec![
             class("auth", &[401], &[]),
             class("auth", &[], &["unauthenticated", "authentication_required", "invalid_session", "auth_expired", "invalid_grant"]),
+            class_scoped("auth", &[], &["device_verification_required"], "account"),
             class_scoped("rate_limit", &[], &["concurrency_busy", "model_account_concurrency_limited"], "account"),
             class("rate_limit", &[], &["model_concurrency_exhausted", "rate_limited", "model_rate_limited", "model_device_rate_limited", "model_risk_throttled", "too_many_requests", "model_gateway_rate_limited", "inference_model_rate_limited"]),
             class("rate_limit", &[429], &[]),
@@ -93,6 +94,7 @@ fn metadata() -> Value {
             rule("ergo_voucher_required", "Ergo 需要模型凭证", "当前账号缺少有效 Ergo 凭证，切换其他账号尝试。", "unsupported", &[], "ergo_voucher_required", "switch_account", "deprioritize", 1800, true, 7200, "model"),
             rule("ergo_voucher_expired", "Ergo 模型凭证已过期", "当前账号 Ergo 凭证已过期，切换其他账号尝试。", "unsupported", &[], "ergo_voucher_expired", "switch_account", "deprioritize", 1800, true, 7200, "model"),
             rule("ergo_voucher_exhausted", "Ergo 模型凭证额度不足", "当前账号 Ergo 凭证无法覆盖本次请求，切换其他账号尝试。", "unsupported", &[], "ergo_voucher_exhausted", "switch_account", "deprioritize", 1800, true, 7200, "model"),
+            rule("device_verification", "设备校验未通过", "当前账号设备身份未登记或指纹无效，切换其他账号并冷却该账号；必要时重新登录。", "auth", &[], "device_verification_required", "switch_account", "fixed", 300, false, 300, "account"),
             rule("vpn_blocked", "出口被识别为 VPN", "上游赞助方拒绝 VPN 出口，切换其他账号尝试并冷却该账号出口。", "unsupported", &[], "vpn_blocked", "switch_account", "fixed", 1800, false, 1800, "account"),
             rule("account_blocked", "账号被上游封禁", "当前账号被封禁或暂停使用，切换其他账号。", "unsupported", &[], "account_blocked", "switch_account", "deprioritize", 1800, true, 7200, "account"),
             rule("device_revoked", "登录设备被吊销", "当前设备已被吊销，切换其他账号并提示重新登录。", "unsupported", &[], "device_revoked", "switch_account", "deprioritize", 1800, true, 7200, "account"),
