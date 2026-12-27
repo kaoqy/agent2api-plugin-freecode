@@ -107,7 +107,7 @@ function verifyDpop(method, url, headers) {
   return payload
 }
 
-function verifyClientHeaders(headers) {
+function verifyClientHeaders(headers, { engineUa = false } = {}) {
   const required = [
     'user-agent', 'x-freecode-version', 'x-freecode-platform', 'x-freecode-architecture',
     'x-freecode-device-label', 'x-freecode-timezone', 'x-freecode-installation', 'x-freecode-machine-identity',
@@ -115,8 +115,14 @@ function verifyClientHeaders(headers) {
   for (const name of required) {
     if (!headers[name]) throw new Error(`缺少客户端请求头 ${name}`)
   }
-  if (!String(headers['user-agent']).startsWith('FreeCode/')) throw new Error('user-agent 必须是 FreeCode/<version>')
-  if (headers['user-agent'] !== `FreeCode/${headers['x-freecode-version']}`) throw new Error('user-agent 与 x-freecode-version 不一致')
+  if (engineUa) {
+    if (!/^opencode\/latest\/\d+\.\d+\.\d+\/(cli|desktop)$/.test(String(headers['user-agent']))) {
+      throw new Error('推理请求 user-agent 必须是 opencode/latest/<engineVersion>/cli')
+    }
+  } else {
+    if (!String(headers['user-agent']).startsWith('FreeCode/')) throw new Error('user-agent 必须是 FreeCode/<version>')
+    if (headers['user-agent'] !== `FreeCode/${headers['x-freecode-version']}`) throw new Error('user-agent 与 x-freecode-version 不一致')
+  }
   if (!['win32', 'darwin', 'linux'].includes(headers['x-freecode-platform'])) throw new Error('x-freecode-platform 无效')
   if (!['x64', 'arm64', 'ia32'].includes(headers['x-freecode-architecture'])) throw new Error('x-freecode-architecture 无效')
   if (!/^h1_[0-9a-f]{64}$/.test(headers['x-freecode-installation'])) throw new Error('x-freecode-installation 形态无效')
@@ -139,6 +145,18 @@ function route(method, url, headers, body) {
   }
   if (url === 'https://auth.freecode.sh/api/auth/oauth2/token' && method === 'POST') {
     return routeToken(headers, body)
+  }
+  if (url === 'https://api.freecode.sh/api/workspace/inference/v1/messages' && method === 'POST') {
+    verifyClientHeaders(headers, { engineUa: true })
+    verifyDpop(method, url, headers)
+    if (headers['x-freecode-surface'] !== 'desktop') upstream.invalidRequests.push('inference missing surface=desktop')
+    if (!headers['x-freecode-conversation']) upstream.invalidRequests.push('inference missing conversation id')
+    if (!/^\d+$/.test(headers['x-freecode-conversation-created-at'] || '')) upstream.invalidRequests.push('inference missing created-at')
+    const parsed = JSON.parse(body.toString('utf8'))
+    upstream.inferenceRequests.push({ headers, body: parsed })
+    const planned = plan(upstream.inferencePlan)
+    if (planned) return typeof planned === 'function' ? planned(parsed, headers) : planned
+    return anthropicSseResponse(parsed.model || 'free')
   }
   verifyHeaders(headers)
   if (url === 'https://api.freecode.sh/api/auth/get-session' && method === 'GET') {
@@ -168,17 +186,6 @@ function route(method, url, headers, body) {
     const planned = plan(upstream.catalogPlan)
     if (planned) return planned
     return jsonRes(200, { models: [{ id: 'free', label: 'DeepSeek 4.1 Flash' }, { id: 'gemini-neon', label: 'Gemini Helium' }], defaultModel: 'free' })
-  }
-  if (url === 'https://api.freecode.sh/api/workspace/inference/v1/messages' && method === 'POST') {
-    verifyDpop(method, url, headers)
-    if (headers['x-freecode-surface'] !== 'desktop') upstream.invalidRequests.push('inference missing surface=desktop')
-    if (!headers['x-freecode-conversation']) upstream.invalidRequests.push('inference missing conversation id')
-    if (!/^\d+$/.test(headers['x-freecode-conversation-created-at'] || '')) upstream.invalidRequests.push('inference missing created-at')
-    const parsed = JSON.parse(body.toString('utf8'))
-    upstream.inferenceRequests.push({ headers, body: parsed })
-    const planned = plan(upstream.inferencePlan)
-    if (planned) return typeof planned === 'function' ? planned(parsed, headers) : planned
-    return anthropicSseResponse(parsed.model || 'free')
   }
   return jsonRes(404, { error: 'not_found', message: `未模拟的请求 ${method} ${url}` })
 }
@@ -652,6 +659,7 @@ console.log('\n[1] 元数据与登录方式')
   eq(meta.capabilities.model_refresh, true, 'capabilities.model_refresh')
   check(Array.isArray(meta.login_methods) && meta.login_methods.length >= 2, 'login_methods 声明 2 种')
   check(meta.settings_schema?.fields?.some((f) => f.key === 'clientVersion'), 'settings_schema 含 clientVersion')
+  check(meta.settings_schema?.fields?.some((f) => f.key === 'engineVersion' && f.default === '2.5.1'), 'settings_schema 含 engineVersion（默认 2.5.1）')
   try { validateSettingsSchema(meta.settings_schema); pass('settings_schema 通过宿主字段校验') }
   catch (error) { fail('settings_schema 通过宿主字段校验', error.message) }
   const ping = callPlugin('ping')
@@ -1059,6 +1067,9 @@ console.log('\n[11] 缓存命中 token 归一化与自动缓存断点')
     },
   })
   check(partial.ok, '已有 system 断点的请求成功')
+  const lastInference = upstream.inferenceRequests[upstream.inferenceRequests.length - 1]
+  eq(lastInference?.headers?.['user-agent'], 'opencode/latest/2.5.1/cli', '推理请求使用桌面端引擎 User-Agent')
+  eq(partialSent.model, 'free', '推理请求保留上游模型名')
   const partialSent = upstream.inferenceRequests[upstream.inferenceRequests.length - 1]?.body || {}
   const lastUser = partialSent.messages?.[partialSent.messages.length - 1]
   check(lastUser?.content?.[lastUser.content.length - 1]?.cache_control?.type === 'ephemeral', '已有 system 断点时仍给最后一条 user 补断点')
@@ -1100,6 +1111,7 @@ console.log('\n[12] classify 严格四档与地区/配额错误分类')
     [503, { providerCode: 'model_concurrency_exhausted', retryAfterSeconds: 5 }],
     [500, {}],
     [404, { code: 'some_unrecognized_code' }],
+    [403, { type: 'error', error: { type: 'api_error', message: 'Open the latest Freecode Desktop app and sign in to continue.' }, message: 'Open the latest Freecode Desktop app and sign in to continue.', code: 'desktop_client_required' }],
   ]
   let allValid = true
   for (const [status, body] of cases) {
@@ -1150,6 +1162,11 @@ console.log('\n[12] classify 严格四档与地区/配额错误分类')
   // 401 裸错误：classify 为 token_expired 而不是 auth。
   const authClass = callPlugin('classify', { status: 401, body: { providerCode: 'authentication_required', message: 'Sign in to continue.' } }).result
   eq(authClass.kind, 'token_expired', '401 classify 为 token_expired')
+
+  // 桌面端引擎标识缺失：fatal + 指引更新 engineVersion。
+  const desktopClass = callPlugin('classify', { status: 403, body: { type: 'error', error: { type: 'api_error', message: 'Open the latest Freecode Desktop app and sign in to continue.' }, message: 'Open the latest Freecode Desktop app and sign in to continue.', code: 'desktop_client_required' } }).result
+  eq(desktopClass.kind, 'fatal', 'desktop_client_required classify 为 fatal')
+  check(desktopClass.message.includes('桌面端引擎版本号') && desktopClass.message.includes('opencode/latest/'), 'desktop_client_required 文案指引更新引擎版本')
 }
 
 console.log('\n[13] usage.query 配额查询（与 account/usage 页面同源）')
