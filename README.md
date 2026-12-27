@@ -25,6 +25,20 @@
 | 版本自愈 | 409 `client_update_required` 时提示在插件设置里更新「客户端版本号」，无需重装插件 |
 | 可选设置 | `clientVersion`（客户端版本号，默认 `0.1.0-rc.2037`）、`timezone`（设备时区，默认 `Asia/Shanghai`） |
 
+## 性能与并发（v0.1.3）
+
+- **会话复用**：优先使用宿主传入的 `session`（来自 `x-session-id`、`prompt_cache_key`、Claude Code `metadata.user_id` 等）派生稳定的 `x-freecode-conversation` 与 `x-freecode-conversation-created-at`；客户端没有会话标识时回退到每账号默认会话。上游会话级前缀缓存可显著降低首字延迟。
+- **每账号 4 路并发**：freecode 上游同一账号同时最多 4 个在途 run（超出返回 429 `All runs are busy`，`Retry-After: 5`）。插件用账号级租约队列把超出请求在插件内排队（4 个槽位、租约 180 秒自动过期），并对 `All runs are busy` 按 `Retry-After` 自动重试最多 3 次。
+- **批量转换**：同一次 `http.read` 内的多个 Anthropic SSE 事件合并为一次 `protocol.push`，转换后的多个 OpenAI chunk 合并为一次 `stream.chunk`，减少宿主往返。
+- **限流处理**：解析 429 的 `Retry-After` 写入 `Error.reset_at`，供宿主冷却/切换账号；普通速率限制不在插件内阻塞。
+- **DPoP 热路径**：账号 secret 在登录/导入时已校验，请求时跳过重复的 P-256 公钥派生。
+
+实测（2026-12-27，真实账号，短回答）：
+
+- 每次新建会话：响应头约 1.6–2.1 秒、首内容约 1.9–2.1 秒；
+- 复用同一会话：响应头约 1.0–1.1 秒、首内容约 1.1–1.5 秒；
+- 同一账号 8 个并发直连上游：4 个 200 + 4 个 429 `All runs are busy`；v0.1.3 由插件并发闸门排队后依次执行。
+
 ## 安装
 
 ### 方式 1：从 GitHub 仓库直接安装（推荐）
@@ -129,6 +143,7 @@ node tools/live-smoke.mjs dist/freecode.wasm    # 真实上游冒烟（无需账
 │   ├── login.rs                 # 设备码登录 / 取消 / 登录方式
 │   ├── account.rs               # 账号视图、稳定身份、凭据 JSON 导入
 │   ├── client.rs                # 客户端头、DPoP、续期、401/403 自愈
+│   ├── concurrency.rs           # 每账号 4 槽位并发租约队列
 │   ├── identity.rs              # 每账号强机器指纹与安装号
 │   ├── dpop.rs                  # ES256 DPoP（P-256 JWK）
 │   ├── chat.rs                  # 对话转发与 Anthropic SSE 结束帧校验
