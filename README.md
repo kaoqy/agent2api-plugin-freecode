@@ -25,7 +25,7 @@
 | 设备身份 | 每个账号独立生成 `quality=strong` 的机器指纹、安装号与设备信息；多账号不共用设备桶 |
 | 故障自愈 | 401 → 刷新 token 重试一次；403 `device_verification_required` → `get-session` 登记设备后重试一次 |
 | 版本自愈 | 409 `client_update_required` 时提示在插件设置里更新「客户端版本号」，无需重装插件 |
-| 可选设置 | `clientVersion`（客户端版本号，默认 `0.1.0-rc.2037`）、`timezone`（设备时区，默认 `Asia/Shanghai`） |
+| 可选设置 | `clientVersion`（写入 `x-freecode-version`，默认 `0.1.0-rc.2041`）、`engineVersion`（桌面端引擎版本，拼成推理 User-Agent `opencode/latest/<engineVersion>/cli`，默认 `2.5.1`）、`timezone`（设备时区，默认 `Asia/Shanghai`） |
 
 ## 性能与并发（v0.1.3）
 
@@ -44,6 +44,8 @@
   - **跨事件保留正数 usage**：freecode 上游会在 `message_start` 报真实 `cache_read_input_tokens`，随后在 `message_delta` 用 `0` 占位；宿主转换器按「字段存在即覆盖」吸收，会把命中 token 覆盖成 0。插件现在记住正数并在后续占位 0 时还原，这是首字正常但日志里始终看不到缓存命中的根因；
   - 客户端没有显式 `cache_control` 断点时，对长上下文自动给 system 与最后一条 user 消息补上 ephemeral 断点；已有断点但最后一条 user 没有断点时，只补 user 断点（总断点数不超过 4），不重复注入；
   - 双重保护：除了向宿主转换器提交前还原 Anthropic usage，还在宿主转换器输出的 OpenAI usage 帧上再做一次正数还原（防止尾部追加的零值 usage 帧把请求日志的命中 token 再覆盖回 0）；同时覆盖 `cachedTokens`、`cacheReadTokens`、`cache_hit_tokens`、`prompt_tokens_details.cached_tokens` 等更多别名与 OpenAI `prompt_tokens`（含缓存总量，缺失 `input_tokens` 时扣除缓存换算）。
+- **桌面端引擎 User-Agent（v0.1.8）**：freecode 推理端点新增 `desktop_client_required` 校验，要求 `User-Agent` 精确匹配当前桌面端引擎 `opencode/latest/<engineVersion>/cli`（实测 2026-12-27 为 `opencode/latest/2.5.1/cli`；`opencode/2.5.1`、`/foo`、旧引擎版本都会 403）。插件现在对推理请求发送该 User-Agent，并新增设置 `engineVersion`（默认 `2.5.1`）；上游更新桌面端后改这一项即可。`x-freecode-version` 仍由 `clientVersion` 控制（2037/2041 均可通过）。
+- **缓存命中说明（v0.1.8 实测）**：用真实账号验证，`free`（DeepSeek 4.1 Flash）与 `gemini-neon` 的 `message_start`/`message_delta` 只返回 `input_tokens` 与 `output_tokens`，即使带显式 `cache_control`、tools、`anthropic-beta` 与复用 `x-freecode-conversation`，上游也**不返回** `cache_read_input_tokens`/`cache_creation_input_tokens`。因此请求日志的缓存列显示 `—` 是上游未上报，而不是插件丢字段；插件仍保留完整的缓存字段归一化/跨事件保留逻辑，上游一旦上报即可显示并正确计费。
 - **会话复用**：优先使用宿主传入的 `session`（来自 `x-session-id`、`prompt_cache_key`、Claude Code `metadata.user_id` 等）派生稳定的 `x-freecode-conversation` 与 `x-freecode-conversation-created-at`；客户端没有会话标识时按首条用户消息哈希区分对话（v0.1.4），再退回每账号默认会话，避免多个对话共用同一个 conversation id 导致前缀缓存互相覆盖。上游会话级前缀缓存可显著降低首字延迟。
 - **每账号 4 路并发**：freecode 上游同一账号同时最多 4 个在途 run（超出返回 429 `All runs are busy`，`Retry-After: 5`）。插件用账号级租约队列把超出请求在插件内排队（4 个槽位、租约 180 秒自动过期），并对 `All runs are busy` 按 `Retry-After` 自动重试最多 3 次。
 - **批量转换**：同一次 `http.read` 内的多个 Anthropic SSE 事件合并为一次 `protocol.push`，转换后的多个 OpenAI chunk 合并为一次 `stream.chunk`，减少宿主往返。
