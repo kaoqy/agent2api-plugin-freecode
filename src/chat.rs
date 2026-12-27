@@ -2,17 +2,27 @@
 //! 调 freecode 上游推理端点 → Anthropic SSE 经宿主 `protocol.convert.v1` 转回
 //! OpenAI Chat SSE，流式推给网关。
 //!
-//! 协议转换（工具调用、思考、图片、usage）全部交给宿主转换器，本文件只处理
-//! freecode 的鉴权/设备错误、结束帧校验与流内错误。
+//! 性能相关：
+//! - 复用会话：按宿主传入的 `session`（或账号默认会话）派生稳定的
+//!   `x-freecode-conversation` 与 `created-at`，吃到上游会话级前缀缓存；
+//! - 批量转换：一次 `http.read` 内的多个 Anthropic 事件合并成一次
+//!   `protocol.push`，转换后的多个 OpenAI chunk 合并成一次 `stream.chunk`；
+//! - 并发闸门：同一账号最多 4 个在途 run（上游硬限制），超出在插件内排队；
+//! - 429 `All runs are busy` 按 `Retry-After` 自动重试；普通限流带 `reset_at`
+//!   返回，交给宿主冷却/切换账号。
 
 use agent2api_wasm_sdk::{
     self as sdk, json, protocol, sse::SseDecoder, Error, Result, Value,
 };
 
 use crate::client;
+use crate::concurrency;
 use crate::config;
-use crate::crypto::{text, uuid_v4};
+use crate::crypto::{sha256, sha256_hex, text, uuid_from_bytes};
 use crate::errors;
+
+const CONVERSATION_TTL_MS: i64 = 86_400_000;
+const MAX_BUSY_RETRIES: u32 = 3;
 
 pub fn strip_model(raw: &str) -> String {
     let raw = raw.trim();
@@ -23,6 +33,79 @@ pub fn strip_model(raw: &str) -> String {
         .to_string()
 }
 
+fn retry_after_ms(headers: &Value) -> Option<i64> {
+    let raw = headers["retry-after"]
+        .as_str()
+        .or_else(|| headers["Retry-After"].as_str())?;
+    let seconds = raw.trim().parse::<f64>().ok()?;
+    if seconds.is_finite() && seconds >= 0.0 {
+        Some((seconds * 1000.0).min(60_000.0) as i64)
+    } else {
+        None
+    }
+}
+
+fn is_runs_busy(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("all runs are busy") || lower.contains("wait for a reply to finish")
+}
+
+/// 从宿主会话标识派生稳定的上游 conversation id / created-at。
+///
+/// 宿主 `conversation` 参数来自客户端会话头（x-session-id、prompt_cache_key、
+/// Claude Code metadata.user_id 等）；没有会话标识时退化为每账号一个默认会话，
+/// 让普通 OpenAI SDK 客户端也能命中前缀缓存。状态保存在宿主 conversation scope，
+/// 只写一次 created_at，后续请求只读。
+fn conversation_for(params: &Value) -> (String, i64) {
+    let session = params["session"].as_str().unwrap_or("").trim();
+    let account = params["account"].as_str().unwrap_or("");
+    let key = if session.is_empty() {
+        "account-default".to_string()
+    } else {
+        sha256_hex(&format!("freecode:session:v1\u{0}{session}"))
+    };
+    let digest = sha256(format!("freecode:conversation:v1\u{0}{account}\u{0}{key}").as_bytes());
+    let id = uuid_from_bytes(digest[..16].to_vec());
+    let now = sdk::now().max(1);
+    let mut created_at = 0i64;
+    if let Ok(snapshot) = sdk::state::conversation_get(&key, "conversation", 1) {
+        if snapshot.compatible {
+            if let Some(value) = snapshot.value["created_at"].as_i64() {
+                if value > 0 {
+                    created_at = value;
+                }
+            }
+            if created_at == 0 {
+                let value = json!({ "created_at": now });
+                match sdk::state::conversation_compare_exchange(
+                    &key,
+                    "conversation",
+                    1,
+                    snapshot.revision,
+                    value,
+                    CONVERSATION_TTL_MS,
+                ) {
+                    Ok(true) => created_at = now,
+                    Ok(false) => {
+                        if let Ok(latest) = sdk::state::conversation_get(&key, "conversation", 1) {
+                            if let Some(value) = latest.value["created_at"].as_i64() {
+                                if value > 0 {
+                                    created_at = value;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    if created_at <= 0 {
+        created_at = now;
+    }
+    (id, created_at)
+}
+
 struct Output {
     decoder: SseDecoder,
     started: bool,
@@ -31,6 +114,7 @@ struct Output {
     finish: bool,
     pending: Vec<Value>,
     pending_bytes: usize,
+    out: String,
 }
 
 impl Output {
@@ -43,7 +127,36 @@ impl Output {
             finish: false,
             pending: Vec::new(),
             pending_bytes: 0,
+            out: String::new(),
         }
+    }
+
+    fn push_event(&mut self, value: &Value) {
+        self.out.push_str("data: ");
+        if let Ok(text) = serde_json::to_string(value) {
+            self.out.push_str(&text);
+        }
+        self.out.push_str("\n\n");
+    }
+
+    fn start(&mut self) -> Result<()> {
+        if !self.started {
+            sdk::stream_head(200)?;
+            self.started = true;
+        }
+        for event in self.pending.drain(..) {
+            self.push_event(&event);
+        }
+        self.pending_bytes = 0;
+        Ok(())
+    }
+
+    fn flush_out(&mut self) -> Result<()> {
+        if !self.out.is_empty() {
+            let bytes = std::mem::take(&mut self.out);
+            sdk::stream_bytes(bytes.as_bytes())?;
+        }
+        Ok(())
     }
 
     fn push(&mut self, bytes: &[u8], model: &str) -> Result<()> {
@@ -59,8 +172,8 @@ impl Output {
                 if !self.finish {
                     return Err(Error::http(502, "FreeCode 上游未返回有效结束原因"));
                 }
-                self.flush()?;
-                sdk::stream_bytes(b"data: [DONE]\n\n")?;
+                self.start()?;
+                self.out.push_str("data: [DONE]\n\n");
                 self.done = true;
                 break;
             }
@@ -91,7 +204,7 @@ impl Output {
             }
             value["model"] = json!(model);
             if self.started {
-                sdk::stream_event(&value)?;
+                self.push_event(&value);
             } else {
                 self.pending_bytes = self.pending_bytes.saturating_add(data.len());
                 if self.pending.len() >= 128 || self.pending_bytes > 1024 * 1024 {
@@ -99,23 +212,11 @@ impl Output {
                 }
                 self.pending.push(value);
                 if self.content || self.finish {
-                    self.flush()?;
+                    self.start()?;
                 }
             }
         }
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<()> {
-        if !self.started {
-            sdk::stream_head(200)?;
-            self.started = true;
-        }
-        for event in self.pending.drain(..) {
-            sdk::stream_event(&event)?;
-        }
-        self.pending_bytes = 0;
-        Ok(())
+        self.flush_out()
     }
 }
 
@@ -228,6 +329,8 @@ fn emit_message_json(value: &Value, model: &str, version: &str) -> Result<()> {
 }
 
 pub fn forward(mut params: Value) -> Result<()> {
+    let session = params["session"].as_str().unwrap_or("").to_string();
+    let account_id = params["account"].as_str().unwrap_or("").to_string();
     let mut original = sdk::take_body(&mut params).unwrap_or(Value::Null);
     drop(params);
     if !original.is_object() {
@@ -252,18 +355,39 @@ pub fn forward(mut params: Value) -> Result<()> {
     object.insert("stream".to_string(), json!(true));
     object.insert("model".to_string(), json!(wire_model));
 
-    let conversation = uuid_v4()?;
-    let created_at = sdk::now().max(1);
+    let conversation = conversation_for(&json!({ "session": session, "account": account_id }));
     let version = config::client_version();
-    let mut response = client::send_account(
-        "POST",
-        config::MESSAGES_URL,
-        json!({ "content-type": "application/json", "accept": "text/event-stream" }),
-        Some(&body),
-        Some("desktop"),
-        Some((&conversation, created_at)),
-        3_600_000,
-    )?;
+
+    // 同账号最多 4 个在途 run；超出在这里排队，避免上游 429 All runs are busy。
+    let _lease = concurrency::acquire()?;
+
+    let mut busy_retries = 0u32;
+    let mut response = loop {
+        let response = client::send_account(
+            "POST",
+            config::MESSAGES_URL,
+            json!({ "content-type": "application/json", "accept": "text/event-stream" }),
+            Some(&body),
+            Some("desktop"),
+            Some((&conversation.0, conversation.1)),
+            3_600_000,
+        )?;
+        if response.status == 429 {
+            let retry_after = retry_after_ms(&response.headers);
+            let bytes = response.bytes(1024 * 1024).unwrap_or_default();
+            let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            let (_, message) = errors::parse_body(&value);
+            let busy = is_runs_busy(&message);
+            if busy && busy_retries < MAX_BUSY_RETRIES {
+                busy_retries += 1;
+                let wait = retry_after.unwrap_or(1_000).clamp(200, 10_000) as u64;
+                sdk::sleep(wait)?;
+                continue;
+            }
+            return Err(errors::rate_limited(retry_after, &message, busy));
+        }
+        break response;
+    };
     let status = response.status;
     let content_type = response.headers["content-type"]
         .as_str()
@@ -292,6 +416,7 @@ pub fn forward(mut params: Value) -> Result<()> {
     let mut output = Output::new();
     let result = (|| -> Result<()> {
         while let Some(bytes) = response.read()? {
+            let mut batch = String::new();
             for data in upstream_decoder.push(&bytes)? {
                 let trimmed = data.trim();
                 if trimmed.is_empty() || trimmed == "[DONE]" {
@@ -307,11 +432,13 @@ pub fn forward(mut params: Value) -> Result<()> {
                 if event["type"] == "message_stop" {
                     upstream_complete = true;
                 }
-                let converted = converter.push(format!("data: {trimmed}\n\n").as_bytes())?;
+                batch.push_str("data: ");
+                batch.push_str(trimmed);
+                batch.push_str("\n\n");
+            }
+            if !batch.is_empty() {
+                let converted = converter.push(batch.as_bytes())?;
                 output.push(&converted, &model)?;
-                if output.done {
-                    break;
-                }
             }
             if output.done {
                 break;
