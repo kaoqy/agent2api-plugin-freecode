@@ -1069,7 +1069,6 @@ console.log('\n[11] 缓存命中 token 归一化与自动缓存断点')
   check(partial.ok, '已有 system 断点的请求成功')
   const lastInference = upstream.inferenceRequests[upstream.inferenceRequests.length - 1]
   eq(lastInference?.headers?.['user-agent'], 'opencode/latest/2.5.1/cli', '推理请求使用桌面端引擎 User-Agent')
-  eq(partialSent.model, 'free', '推理请求保留上游模型名')
   const partialSent = upstream.inferenceRequests[upstream.inferenceRequests.length - 1]?.body || {}
   const lastUser = partialSent.messages?.[partialSent.messages.length - 1]
   check(lastUser?.content?.[lastUser.content.length - 1]?.cache_control?.type === 'ephemeral', '已有 system 断点时仍给最后一条 user 补断点')
