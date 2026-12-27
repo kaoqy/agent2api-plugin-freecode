@@ -427,6 +427,13 @@ fn friendly_class_message(status: u16, code: &str, message: &str, kind: &str) ->
             if is_device_verification(code) {
                 return "FreeCode 设备校验未通过（device_verification_required）：设备身份未登记或指纹无效。请在 Agent2API 中重新登录该账号，或检查该账号是否配置了可用的出口代理。".to_string();
             }
+            if code == "desktop_client_required" || lower.contains("open the latest freecode desktop") {
+                return format!(
+                    "FreeCode 推理端点要求最新桌面端引擎标识（desktop_client_required）：请把插件设置「桌面端引擎版本号」更新为当前桌面端 engineVersion（最新为 {}，可用 GET https://releases.freecode.sh/native/desktop/channels/rc.json 查看），插件会以 opencode/latest/<引擎版本>/cli 作为推理 User-Agent 重试；同时确认 x-freecode-surface=desktop 与 machine-identity 有效{}",
+                    crate::config::engine_version(),
+                    if detail.is_empty() { String::new() } else { format!("（上游原文：{detail}）") }
+                );
+            }
             if is_region_code(code) || lower.contains("available in your region") || lower.contains("region unavailable") || code_lower.contains("available in your region") {
                 return region_message(message);
             }
