@@ -27,6 +27,7 @@
 
 ## 性能与并发（v0.1.3）
 
+- **缓存命中 token（v0.1.5）**：把上游 usage 的 camelCase / 短名（`input`、`output`、`cacheRead`、`cacheWrite` 等）归一化为 Anthropic 规范字段，流式与非流式回退都返回 `prompt_tokens_details.cached_tokens` 与 `cache_creation_input_tokens`；客户端没有显式 `cache_control` 断点时，对长上下文自动给 system、tools 最后一项和最后一条 user 消息补上 ephemeral 断点，避免上游不返回命中 token 导致按全量输入计费。客户端已有断点时原样保留、不重复注入。
 - **会话复用**：优先使用宿主传入的 `session`（来自 `x-session-id`、`prompt_cache_key`、Claude Code `metadata.user_id` 等）派生稳定的 `x-freecode-conversation` 与 `x-freecode-conversation-created-at`；客户端没有会话标识时按首条用户消息哈希区分对话（v0.1.4），再退回每账号默认会话，避免多个对话共用同一个 conversation id 导致前缀缓存互相覆盖。上游会话级前缀缓存可显著降低首字延迟。
 - **每账号 4 路并发**：freecode 上游同一账号同时最多 4 个在途 run（超出返回 429 `All runs are busy`，`Retry-After: 5`）。插件用账号级租约队列把超出请求在插件内排队（4 个槽位、租约 180 秒自动过期），并对 `All runs are busy` 按 `Retry-After` 自动重试最多 3 次。
 - **批量转换**：同一次 `http.read` 内的多个 Anthropic SSE 事件合并为一次 `protocol.push`，转换后的多个 OpenAI chunk 合并为一次 `stream.chunk`，减少宿主往返。
