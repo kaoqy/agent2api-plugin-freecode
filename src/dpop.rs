@@ -3,6 +3,7 @@
 //! 载荷声明 htm/htu/iat/jti，带 access token 时附 ath=base64url(sha256(token))。
 
 use agent2api_wasm_sdk::{json, Error, Result, Value};
+use base64::Engine;
 use p256::ecdsa::signature::hazmat::PrehashSigner;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
@@ -13,10 +14,10 @@ use crate::errors;
 
 #[derive(Clone, Debug)]
 pub struct Jwk {
-    pub x: String,
-    pub y: String,
     pub kty: String,
     pub crv: String,
+    pub x: String,
+    pub y: String,
     pub d: String,
 }
 
@@ -52,6 +53,14 @@ impl Jwk {
     }
 
     pub fn from_value(value: &Value) -> Result<Self> {
+        let key = Self::from_trusted_value(value)?;
+        key.signing_key()?;
+        Ok(key)
+    }
+
+    /// 请求热路径使用：账号 secret 在登录/导入时已经完整校验过，这里只检查
+    /// 字段形状，省掉每次请求重复做一次 P-256 公钥派生。
+    pub fn from_trusted_value(value: &Value) -> Result<Self> {
         let kty = value["kty"].as_str().unwrap_or("").to_string();
         let crv = value["crv"].as_str().unwrap_or("").to_string();
         let x = value["x"].as_str().unwrap_or("").trim().to_string();
@@ -60,9 +69,7 @@ impl Jwk {
         if kty != "EC" || crv != "P-256" || x.is_empty() || y.is_empty() || d.is_empty() {
             return Err(Error::http(400, "DPoP 私钥必须包含 EC / P-256 的 x、y、d"));
         }
-        let key = Self { kty, crv, x, y, d };
-        key.signing_key()?;
-        Ok(key)
+        Ok(Self { kty, crv, x, y, d })
     }
 
     pub fn to_value(&self) -> Value {
@@ -84,8 +91,13 @@ impl Jwk {
         Ok(signing)
     }
 
+    fn signing_key_unchecked(&self) -> Result<SigningKey> {
+        let d = decode_field(&self.d, "d")?;
+        SigningKey::from_slice(&d).map_err(|_| Error::http(400, "DPoP 私钥无效"))
+    }
+
     pub fn proof(&self, method: &str, url: &str, access_token: Option<&str>) -> Result<String> {
-        let signing = self.signing_key()?;
+        let signing = self.signing_key_unchecked()?;
         let header = json!({
             "typ": "dpop+jwt",
             "alg": "ES256",
