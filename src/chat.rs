@@ -50,53 +50,104 @@ fn number_value(value: &Value) -> Option<Value> {
 }
 
 fn first_number(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<Value> {
-    keys.iter()
-        .find_map(|key| object.get(*key).and_then(number_value))
+    let mut zero = None;
+    for key in keys {
+        if let Some(value) = object.get(*key).and_then(number_value) {
+            if value.as_i64().is_some_and(|number| number > 0) {
+                return Some(value);
+            }
+            zero = Some(value);
+        }
+    }
+    zero
 }
 
-/// 把上游 usage 的别名（camelCase / 短名）归一成 Anthropic 规范字段，
+fn nested_number(usage: &serde_json::Map<String, Value>, containers: &[&str], keys: &[&str]) -> Option<Value> {
+    for container in containers {
+        if let Some(details) = usage.get(*container).and_then(Value::as_object) {
+            if let Some(value) = first_number(details, keys) {
+                if value.as_i64().is_some_and(|number| number > 0) {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 把上游 usage 的别名（camelCase / 短名 / OpenAI 嵌套形态）归一成 Anthropic 规范字段，
 /// 让宿主的 Anthropic→OpenAI 转换器能正确读出缓存命中/写入 token。
+/// 占位 0 不覆盖同帧里的正数别名；任意别名有正数时优先正数。
 fn normalize_usage(usage: &mut Value) {
     let Some(object) = usage.as_object_mut() else {
         return;
     };
-    if !object.contains_key("input_tokens") {
+    if !object.get("input_tokens").and_then(number_value).is_some_and(|value| value.as_i64().is_some_and(|number| number > 0)) {
         if let Some(value) = first_number(object, &["input"]) {
             object.insert("input_tokens".into(), value);
         }
     }
-    if !object.contains_key("output_tokens") {
+    if !object.get("output_tokens").and_then(number_value).is_some_and(|value| value.as_i64().is_some_and(|number| number > 0)) {
         if let Some(value) = first_number(object, &["output"]) {
             object.insert("output_tokens".into(), value);
         }
     }
-    if !object.contains_key("cache_read_input_tokens") {
-        if let Some(value) = first_number(
+    let cache_read = first_number(
+        object,
+        &[
+            "cacheRead",
+            "cache_read",
+            "cache_read_input_tokens",
+            "cacheReadInputTokens",
+            "cache_read_tokens",
+            "cached_tokens",
+            "cached_input_tokens",
+            "prompt_cache_hit_tokens",
+        ],
+    )
+    .or_else(|| {
+        nested_number(
             object,
-            &[
-                "cacheRead",
-                "cache_read",
-                "cacheReadInputTokens",
-                "cache_read_tokens",
-                "cached_tokens",
-                "cached_input_tokens",
-                "prompt_cache_hit_tokens",
-            ],
-        ) {
+            &["prompt_tokens_details", "input_tokens_details"],
+            &["cached_tokens", "cache_read_tokens", "cached_input_tokens"],
+        )
+    });
+    if let Some(value) = cache_read {
+        let replace = match object.get("cache_read_input_tokens").and_then(number_value).and_then(|value| value.as_i64()) {
+            Some(current) => current <= 0 && value.as_i64().is_some_and(|number| number > 0),
+            None => true,
+        };
+        if replace {
             object.insert("cache_read_input_tokens".into(), value);
         }
     }
-    if !object.contains_key("cache_creation_input_tokens") {
-        if let Some(value) = first_number(
-            object,
-            &[
-                "cacheWrite",
-                "cache_write",
-                "cacheWriteInputTokens",
-                "cache_creation_tokens",
-                "cache_write_tokens",
-            ],
-        ) {
+    let cache_creation = first_number(
+        object,
+        &[
+            "cacheWrite",
+            "cache_write",
+            "cache_creation_input_tokens",
+            "cacheWriteInputTokens",
+            "cache_creation_tokens",
+            "cache_write_tokens",
+        ],
+    )
+    .or_else(|| {
+        object
+            .get("cache_creation")
+            .and_then(Value::as_object)
+            .and_then(|details| {
+                let short = details.get("ephemeral_5m_input_tokens").and_then(number_value).and_then(|value| value.as_i64()).unwrap_or(0);
+                let long = details.get("ephemeral_1h_input_tokens").and_then(number_value).and_then(|value| value.as_i64()).unwrap_or(0);
+                (short > 0 || long > 0).then(|| json!(short.saturating_add(long)))
+            })
+    });
+    if let Some(value) = cache_creation {
+        let replace = match object.get("cache_creation_input_tokens").and_then(number_value).and_then(|value| value.as_i64()) {
+            Some(current) => current <= 0 && value.as_i64().is_some_and(|number| number > 0),
+            None => true,
+        };
+        if replace {
             object.insert("cache_creation_input_tokens".into(), value);
         }
     }
@@ -113,16 +164,62 @@ fn normalize_usage_event(event: &mut Value) {
     }
 }
 
-fn has_cache_control(value: &Value) -> bool {
+/// 跨事件保留正数 usage：上游常在 message_start 报真实输入/缓存，
+/// 在 message_delta 用 0 占位；宿主转换器按「字段存在即覆盖」吸收，
+/// 不还原就会把命中 token 覆盖成 0。
+#[derive(Default)]
+struct UsageHistory {
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_creation: i64,
+}
+
+fn restore_usage(usage: &mut Value, history: &mut UsageHistory) {
+    normalize_usage(usage);
+    let Some(object) = usage.as_object_mut() else {
+        return;
+    };
+    let fields: [(&str, &mut i64); 4] = [
+        ("input_tokens", &mut history.input),
+        ("output_tokens", &mut history.output),
+        ("cache_read_input_tokens", &mut history.cache_read),
+        ("cache_creation_input_tokens", &mut history.cache_creation),
+    ];
+    for (key, slot) in fields {
+        match object
+            .get(key)
+            .and_then(number_value)
+            .and_then(|value| value.as_i64())
+        {
+            Some(value) if value > 0 => *slot = value,
+            Some(_) if *slot > 0 => {
+                object.insert(key.into(), json!(*slot));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn restore_usage_event(event: &mut Value, history: &mut UsageHistory) {
+    if let Some(usage) = event.get_mut("usage") {
+        restore_usage(usage, history);
+    }
+    if let Some(message) = event.get_mut("message") {
+        if let Some(usage) = message.get_mut("usage") {
+            restore_usage(usage, history);
+        }
+    }
+}
+
+fn count_cache_control(value: &Value) -> usize {
     match value {
         Value::Object(object) => {
-            if object.get("cache_control").is_some_and(Value::is_object) {
-                return true;
-            }
-            object.values().any(has_cache_control)
+            let own = usize::from(object.get("cache_control").is_some_and(Value::is_object));
+            own + object.values().map(count_cache_control).sum::<usize>()
         }
-        Value::Array(items) => items.iter().any(has_cache_control),
-        _ => false,
+        Value::Array(items) => items.iter().map(count_cache_control).sum(),
+        _ => 0,
     }
 }
 
@@ -130,33 +227,37 @@ fn has_cache_control(value: &Value) -> bool {
 /// system 末尾 + 最后一条 user 消息（覆盖 system/tools/历史前缀），
 /// 让上游真正返回 cache_read_input_tokens（否则全部按未缓存输入计费）。
 fn ensure_cache_control(body: &mut Value) {
-    if has_cache_control(body) {
-        return;
-    }
     let size = serde_json::to_string(body).map(|text| text.len()).unwrap_or(0);
     if size < 4096 {
         return;
     }
+    let explicit_count = count_cache_control(body);
+    if explicit_count >= 4 {
+        return;
+    }
+    let explicit = explicit_count > 0;
     let cache = json!({ "type": "ephemeral" });
     let Some(object) = body.as_object_mut() else {
         return;
     };
-    if let Some(system) = object.get_mut("system") {
-        match system {
-            Value::String(text) if !text.is_empty() => {
-                let text = text.clone();
-                *system = json!([{ "type": "text", "text": text, "cache_control": cache }]);
-            }
-            Value::Array(blocks) => {
-                if let Some(last) = blocks
-                    .iter_mut()
-                    .rev()
-                    .find(|block| block.is_object() && block.get("cache_control").is_none())
-                {
-                    last["cache_control"] = cache.clone();
+    if !explicit {
+        if let Some(system) = object.get_mut("system") {
+            match system {
+                Value::String(text) if !text.is_empty() => {
+                    let text = text.clone();
+                    *system = json!([{ "type": "text", "text": text, "cache_control": cache }]);
                 }
+                Value::Array(blocks) => {
+                    if let Some(last) = blocks
+                        .iter_mut()
+                        .rev()
+                        .find(|block| block.is_object() && block.get("cache_control").is_none())
+                    {
+                        last["cache_control"] = cache.clone();
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     if let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) {
@@ -617,6 +718,7 @@ pub fn forward(mut params: Value) -> Result<()> {
     let mut converter = protocol::Converter::new("anthropic", &wire_model)?;
     let mut upstream_decoder = SseDecoder::default();
     let mut upstream_complete = false;
+    let mut usage_history = UsageHistory::default();
     let mut output = Output::new();
     let result = (|| -> Result<()> {
         while let Some(bytes) = response.read()? {
@@ -636,7 +738,7 @@ pub fn forward(mut params: Value) -> Result<()> {
                 if event["type"] == "message_stop" {
                     upstream_complete = true;
                 }
-                normalize_usage_event(&mut event);
+                restore_usage_event(&mut event, &mut usage_history);
                 let event_text = serde_json::to_string(&event)
                     .map_err(|_| Error::http(502, "FreeCode 上游事件序列化失败"))?;
                 batch.push_str("data: ");
