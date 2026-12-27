@@ -9,6 +9,7 @@
 mod account;
 mod chat;
 mod client;
+mod concurrency;
 mod config;
 mod crypto;
 mod dpop;
