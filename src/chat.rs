@@ -78,58 +78,69 @@ fn nested_number(usage: &serde_json::Map<String, Value>, containers: &[&str], ke
 /// 把上游 usage 的别名（camelCase / 短名 / OpenAI 嵌套形态）归一成 Anthropic 规范字段，
 /// 让宿主的 Anthropic→OpenAI 转换器能正确读出缓存命中/写入 token。
 /// 占位 0 不覆盖同帧里的正数别名；任意别名有正数时优先正数。
+fn positive(value: &Value) -> Option<i64> {
+    number_value(value).and_then(|v| v.as_i64()).filter(|n| *n > 0)
+}
+
 fn normalize_usage(usage: &mut Value) {
     let Some(object) = usage.as_object_mut() else {
         return;
     };
-    if !object.get("input_tokens").and_then(number_value).is_some_and(|value| value.as_i64().is_some_and(|number| number > 0)) {
-        if let Some(value) = first_number(object, &["input"]) {
-            object.insert("input_tokens".into(), value);
-        }
-    }
-    if !object.get("output_tokens").and_then(number_value).is_some_and(|value| value.as_i64().is_some_and(|number| number > 0)) {
-        if let Some(value) = first_number(object, &["output"]) {
-            object.insert("output_tokens".into(), value);
-        }
-    }
-    let cache_read = first_number(
+    let top_cache_read = first_number(
         object,
         &[
+            "cache_read_input_tokens",
             "cacheRead",
             "cache_read",
-            "cache_read_input_tokens",
             "cacheReadInputTokens",
             "cache_read_tokens",
+            "cacheReadTokens",
             "cached_tokens",
+            "cachedTokens",
             "cached_input_tokens",
+            "cachedInputTokens",
             "prompt_cache_hit_tokens",
+            "promptCacheHitTokens",
+            "cache_hit_tokens",
+            "cacheHitTokens",
         ],
-    )
-    .or_else(|| {
+    );
+    let top_cache_positive = top_cache_read
+        .as_ref()
+        .is_some_and(|value| value.as_i64().is_some_and(|number| number > 0));
+    let cache_read = if top_cache_positive {
+        top_cache_read
+    } else {
         nested_number(
             object,
             &["prompt_tokens_details", "input_tokens_details"],
             &["cached_tokens", "cache_read_tokens", "cached_input_tokens"],
         )
-    });
-    if let Some(value) = cache_read {
-        let replace = match object.get("cache_read_input_tokens").and_then(number_value).and_then(|value| value.as_i64()) {
-            Some(current) => current <= 0 && value.as_i64().is_some_and(|number| number > 0),
-            None => true,
+        .or(top_cache_read)
+    };
+    if let Some(value) = &cache_read {
+        let replace = match object.get("cache_read_input_tokens").and_then(positive) {
+            Some(_) => false,
+            None => value.as_i64().is_some_and(|number| number > 0)
+                || !object.contains_key("cache_read_input_tokens"),
         };
         if replace {
-            object.insert("cache_read_input_tokens".into(), value);
+            object.insert("cache_read_input_tokens".into(), value.clone());
         }
     }
     let cache_creation = first_number(
         object,
         &[
+            "cache_creation_input_tokens",
             "cacheWrite",
             "cache_write",
-            "cache_creation_input_tokens",
             "cacheWriteInputTokens",
             "cache_creation_tokens",
+            "cacheCreationInputTokens",
+            "cacheCreationTokens",
             "cache_write_tokens",
+            "cacheWriteTokens",
+            "prompt_cache_write_tokens",
         ],
     )
     .or_else(|| {
@@ -142,24 +153,54 @@ fn normalize_usage(usage: &mut Value) {
                 (short > 0 || long > 0).then(|| json!(short.saturating_add(long)))
             })
     });
-    if let Some(value) = cache_creation {
-        let replace = match object.get("cache_creation_input_tokens").and_then(number_value).and_then(|value| value.as_i64()) {
-            Some(current) => current <= 0 && value.as_i64().is_some_and(|number| number > 0),
-            None => true,
+    if let Some(value) = &cache_creation {
+        let replace = match object.get("cache_creation_input_tokens").and_then(positive) {
+            Some(_) => false,
+            None => value.as_i64().is_some_and(|number| number > 0)
+                || !object.contains_key("cache_creation_input_tokens"),
         };
         if replace {
-            object.insert("cache_creation_input_tokens".into(), value);
+            object.insert("cache_creation_input_tokens".into(), value.clone());
         }
     }
-}
 
-fn normalize_usage_event(event: &mut Value) {
-    if let Some(usage) = event.get_mut("usage") {
-        normalize_usage(usage);
+    let input_present_zero = object
+        .get("input_tokens")
+        .and_then(number_value)
+        .and_then(|value| value.as_i64())
+        .is_some_and(|number| number <= 0);
+    if object.get("input_tokens").and_then(positive).is_none() {
+        let alias = first_number(object, &["input", "prompt_cache_miss_tokens", "inputTokens"])
+            .filter(|value| value.as_i64().is_some_and(|n| n > 0));
+        if let Some(value) = alias {
+            object.insert("input_tokens".into(), value);
+        } else if !object.contains_key("input_tokens") || input_present_zero {
+            // OpenAI 口径 prompt_tokens 是包含缓存的总输入：缺失/占位 0 时转换并扣除缓存。
+            if let Some(total) = first_number(object, &["prompt_tokens", "promptTokens"]) {
+                let total_i = total.as_i64().unwrap_or(0).max(0);
+                if total_i > 0 {
+                    let cached = object.get("cache_read_input_tokens").and_then(number_value).and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+                    let written = object.get("cache_creation_input_tokens").and_then(number_value).and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+                    object.insert("input_tokens".into(), json!(total_i.saturating_sub(cached).saturating_sub(written).max(0)));
+                }
+            }
+        }
+    } else {
+        // 同时出现 input_tokens 与 OpenAI prompt_tokens 且二者相等时，input_tokens 很可能是含缓存的总量：
+        // 按 prompt - cache_read - cache_write 折成 Anthropic 的“未缓存切片”，避免宿主重复相加。
+        let input = object.get("input_tokens").and_then(positive).unwrap_or(0);
+        let total = first_number(object, &["prompt_tokens", "promptTokens"]).and_then(|value| value.as_i64()).unwrap_or(0);
+        let cached = object.get("cache_read_input_tokens").and_then(number_value).and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+        let written = object.get("cache_creation_input_tokens").and_then(number_value).and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+        if total > 0 && total == input && (cached > 0 || written > 0) {
+            object.insert("input_tokens".into(), json!(total.saturating_sub(cached).saturating_sub(written).max(0)));
+        }
     }
-    if let Some(message) = event.get_mut("message") {
-        if let Some(usage) = message.get_mut("usage") {
-            normalize_usage(usage);
+    if object.get("output_tokens").and_then(positive).is_none() {
+        if let Some(value) = first_number(object, &["output", "completion_tokens", "outputTokens", "completionTokens"]) {
+            if value.as_i64().is_some_and(|n| n > 0) || !object.contains_key("output_tokens") {
+                object.insert("output_tokens".into(), value);
+            }
         }
     }
 }
@@ -209,6 +250,56 @@ fn restore_usage_event(event: &mut Value, history: &mut UsageHistory) {
         if let Some(usage) = message.get_mut("usage") {
             restore_usage(usage, history);
         }
+    }
+}
+
+/// OpenAI chat 帧层面的二次保护：宿主 `ChatFromAnthropicStream` 只在收尾输出一个 usage 帧，
+/// 但仍防御后续零值 usage 帧覆盖，保证网关遥测与下游客户端看到正数的命中 token。
+#[derive(Default)]
+struct ChatUsageHistory {
+    prompt: i64,
+    completion: i64,
+    cached: i64,
+    creation: i64,
+}
+
+fn restore_chat_usage(usage: &mut Value, history: &mut ChatUsageHistory) {
+    let Some(object) = usage.as_object_mut() else {
+        return;
+    };
+    let cached = object.get("cache_read_input_tokens").and_then(positive)
+        .or_else(|| object.get("prompt_tokens_details").and_then(|d| positive(&d["cached_tokens"])))
+        .or_else(|| object.get("cached_tokens").and_then(positive))
+        .or_else(|| object.get("prompt_cache_hit_tokens").and_then(positive));
+    if let Some(value) = cached {
+        history.cached = value;
+    } else if history.cached > 0 {
+        object.insert("cache_read_input_tokens".into(), json!(history.cached));
+        let details = object.entry("prompt_tokens_details").or_insert_with(|| json!({}));
+        if details.is_object() {
+            details["cached_tokens"] = json!(history.cached);
+        }
+    }
+
+    if let Some(value) = object.get("cache_creation_input_tokens").and_then(positive) {
+        history.creation = value;
+    } else if history.creation > 0 {
+        object.insert("cache_creation_input_tokens".into(), json!(history.creation));
+    }
+    if let Some(value) = object.get("completion_tokens").and_then(positive) {
+        history.completion = value;
+    } else if history.completion > 0 {
+        object.insert("completion_tokens".into(), json!(history.completion));
+    }
+    if let Some(value) = object.get("prompt_tokens").and_then(positive) {
+        history.prompt = value;
+    } else if history.prompt > 0 {
+        object.insert("prompt_tokens".into(), json!(history.prompt));
+    }
+    let prompt = object.get("prompt_tokens").and_then(positive).unwrap_or(0);
+    let completion = object.get("completion_tokens").and_then(positive).unwrap_or(0);
+    if prompt > 0 || completion > 0 {
+        object.insert("total_tokens".into(), json!(prompt.saturating_add(completion)));
     }
 }
 
@@ -302,7 +393,10 @@ fn retry_after_ms(headers: &Value) -> Option<i64> {
     }
 }
 
-fn is_runs_busy(message: &str) -> bool {
+fn is_runs_busy(message: &str, code: &str) -> bool {
+    if matches!(code, "model_account_concurrency_limited" | "model_concurrency_exhausted" | "concurrency_busy") {
+        return true;
+    }
     let lower = message.to_ascii_lowercase();
     lower.contains("all runs are busy") || lower.contains("wait for a reply to finish")
 }
@@ -405,6 +499,7 @@ struct Output {
     pending: Vec<Value>,
     pending_bytes: usize,
     out: String,
+    chat_usage: ChatUsageHistory,
 }
 
 impl Output {
@@ -418,6 +513,7 @@ impl Output {
             pending: Vec::new(),
             pending_bytes: 0,
             out: String::new(),
+            chat_usage: ChatUsageHistory::default(),
         }
     }
 
@@ -470,6 +566,9 @@ impl Output {
             }
             let mut value: Value = serde_json::from_str(trimmed)
                 .map_err(|_| Error::http(502, "FreeCode 转换后的流式事件不是有效 JSON"))?;
+            if let Some(usage) = value.get_mut("usage") {
+                restore_chat_usage(usage, &mut self.chat_usage);
+            }
             if value.get("error").is_some_and(|error| !error.is_null()) {
                 return Err(stream_error(&value));
             }
@@ -513,29 +612,21 @@ impl Output {
 
 fn upstream_error_from_event(event: &Value, version: &str) -> Error {
     let error = &event["error"];
-    let code = {
-        let value = text(error, &["code", "type"]);
-        if value.is_empty() {
-            text(event, &["code"])
-        } else {
-            value
-        }
-    };
-    let message = {
-        let value = text(error, &["message", "msg"]);
-        if value.is_empty() {
-            text(event, &["message"])
-        } else {
-            value
-        }
-    };
     let status = error["status"]
         .as_u64()
         .or_else(|| event["status"].as_u64())
+        .or_else(|| event["statusCode"].as_u64())
         .and_then(|value| u16::try_from(value).ok())
         .filter(|status| (400..600).contains(status))
-        .unwrap_or(502);
-    errors::upstream_fields(status, &code, &message, version)
+        .unwrap_or_else(|| {
+            let (code, message) = errors::parse_body(event);
+            if errors::is_version_refused(409, &code) { 409 }
+            else if errors::is_device_verification(&code) { 403 }
+            else if code == "rate_limit_error" || message.to_ascii_lowercase().contains("rate limit") { 429 }
+            else if message.to_ascii_lowercase().contains("unauthorized") || message.to_ascii_lowercase().contains("sign in") { 401 }
+            else { 502 }
+        });
+    errors::upstream(status, event, version)
 }
 
 fn stream_error(value: &Value) -> Error {
@@ -681,15 +772,30 @@ pub fn forward(mut params: Value) -> Result<()> {
             let retry_after = retry_after_ms(&response.headers);
             let bytes = response.bytes(1024 * 1024).unwrap_or_default();
             let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
-            let (_, message) = errors::parse_body(&value);
-            let busy = is_runs_busy(&message);
+            let (code, message) = errors::parse_body(&value);
+            let busy = is_runs_busy(&message, &code);
             if busy && busy_retries < MAX_BUSY_RETRIES {
                 busy_retries += 1;
-                let wait = retry_after.unwrap_or(1_000).clamp(200, 10_000) as u64;
+                let wait = retry_after.unwrap_or(800).clamp(300, 3_000) as u64;
                 sdk::sleep(wait)?;
                 continue;
             }
-            return Err(errors::rate_limited(retry_after, &message, busy));
+            let mut error = if value.is_object() {
+                errors::upstream(429, &value, &version)
+            } else {
+                errors::rate_limited(retry_after, &message, busy)
+            };
+            error.status = Some(429);
+            if let Some(after_ms) = retry_after {
+                let header_reset = sdk::now().saturating_add(after_ms.max(1_000));
+                if error.reset_at.is_none_or(|current| header_reset > current) {
+                    error.reset_at = Some(header_reset);
+                }
+            }
+            if busy && matches!(error.code.as_deref(), None | Some("rate_limited")) {
+                error.code = Some("concurrency_busy".into());
+            }
+            return Err(error);
         }
         break response;
     };
@@ -699,11 +805,19 @@ pub fn forward(mut params: Value) -> Result<()> {
         .unwrap_or("")
         .to_ascii_lowercase();
     if !(200..300).contains(&status) {
+        let retry_after = retry_after_ms(&response.headers);
         let bytes = response.bytes(1024 * 1024).unwrap_or_default();
         let value = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
             json!({ "message": String::from_utf8_lossy(&bytes).chars().take(400).collect::<String>() })
         });
-        return Err(errors::upstream(status, &value, &version));
+        let mut error = errors::upstream(status, &value, &version);
+        if let Some(after_ms) = retry_after {
+            let header_reset = sdk::now().saturating_add(after_ms.max(1_000));
+            if error.reset_at.is_none_or(|current| header_reset > current) {
+                error.reset_at = Some(header_reset);
+            }
+        }
+        return Err(error);
     }
     if content_type.contains("text/html") {
         return Err(Error::http(502, "FreeCode 返回了网页而不是模型回答"));
