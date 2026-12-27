@@ -757,12 +757,13 @@ pub fn forward(mut params: Value) -> Result<()> {
     // 同账号最多 4 个在途 run；超出在这里排队，避免上游 429 All runs are busy。
     let _lease = concurrency::acquire()?;
 
+    let engine_agent = config::engine_user_agent();
     let mut busy_retries = 0u32;
     let mut response = loop {
         let response = client::send_account(
             "POST",
             config::MESSAGES_URL,
-            json!({ "content-type": "application/json", "accept": "text/event-stream" }),
+            json!({ "content-type": "application/json", "accept": "text/event-stream", "user-agent": engine_agent }),
             Some(&body),
             Some("desktop"),
             Some((&conversation.0, conversation.1)),
