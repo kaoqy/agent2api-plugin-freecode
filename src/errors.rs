@@ -4,8 +4,17 @@
 
 use agent2api_wasm_sdk::{json, Error, Result, Value};
 
+use crate::config::DEFAULT_CLIENT_VERSION;
+
 pub fn local(message: impl Into<String>) -> Error {
     Error::new(message)
+}
+
+pub fn integer(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
 }
 
 pub fn parse_body(body: &Value) -> (String, String) {
@@ -57,6 +66,19 @@ pub fn parse_body(body: &Value) -> (String, String) {
     (code, message)
 }
 
+/// 从字节响应体解析错误；非 JSON 时保留截断后的原文。
+pub fn parse_bytes(bytes: &[u8]) -> (String, String) {
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return (String::new(), String::new());
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(value) => parse_body(&value),
+        Err(_) => (String::new(), trimmed.chars().take(500).collect()),
+    }
+}
+
 pub fn redact(mut message: String, secrets: &[&str]) -> String {
     for secret in secrets {
         if secret.len() >= 6 {
@@ -70,6 +92,11 @@ pub fn is_device_verification(code: &str) -> bool {
     code.eq_ignore_ascii_case("device_verification_required")
 }
 
+pub fn is_version_refused(status: u16, code: &str) -> bool {
+    code.eq_ignore_ascii_case("client_update_required") || status == 409
+}
+
+/// 把上游 HTTP 错误转成宿主可分类的 Error。
 pub fn upstream(status: u16, body: &Value, version: &str) -> Error {
     let (code, message) = parse_body(body);
     upstream_fields(status, &code, &message, version)
@@ -115,6 +142,7 @@ pub fn upstream_fields(status: u16, code: &str, message: &str, version: &str) ->
     error
 }
 
+/// 登录/续期/校验失败时使用，避免把上游原始错误体直接回显。
 pub fn operation(op: &str, status: u16, code: &str, message: &str) -> Error {
     let detail = match (code.is_empty(), message.is_empty()) {
         (false, false) => format!("{code}: {message}"),
@@ -137,6 +165,26 @@ pub fn operation(op: &str, status: u16, code: &str, message: &str) -> Error {
     }
 }
 
+/// 流式响应中发生错误时追加给宿主的错误事件（与其它提供商同形）。
+/// 429 限流/并发繁忙：保留上游说明，并把 `Retry-After` 折算成 reset_at 供宿主冷却。
+pub fn rate_limited(retry_after_ms: Option<i64>, message: &str, busy: bool) -> Error {
+    let now = agent2api_wasm_sdk::now();
+    let detail: String = message.trim().chars().take(220).collect();
+    let detail = if detail.is_empty() {
+        String::new()
+    } else {
+        format!("：{detail}")
+    };
+    let (code, text) = if busy {
+        ("concurrency_busy", format!("FreeCode 账号并发已满（最多 4 个同时对话）{detail}"))
+    } else {
+        ("rate_limited", format!("FreeCode 上游限流{detail}"))
+    };
+    let mut error = Error::http(429, text).with_code(code);
+    error.reset_at = Some(now.saturating_add(retry_after_ms.unwrap_or(5_000).max(1_000)));
+    error
+}
+
 pub fn event(error: &Error) -> Value {
     json!({
         "error": {
@@ -151,9 +199,14 @@ pub fn event(error: &Error) -> Value {
     })
 }
 
+pub fn version_hint() -> &'static str {
+    DEFAULT_CLIENT_VERSION
+}
+
+/// `classify` 方法：给宿主一个稳定的错误分类。
 pub fn classify(status: u16, body: &Value) -> Result<Value> {
     let (code, _) = parse_body(body);
-    let kind = if code.eq_ignore_ascii_case("client_update_required") || status == 409 {
+    let kind = if is_version_refused(status, &code) {
         "unsupported"
     } else if is_device_verification(&code) || status == 401 {
         "auth"
