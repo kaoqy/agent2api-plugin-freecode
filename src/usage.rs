@@ -144,35 +144,54 @@ fn build_window(spec: &WindowSpec, provider_id: &str) -> (Value, Value) {
 }
 
 /// 与桌面端 account/usage 页面一致的共享日额度模型分组：
-/// 当 Ember 处于 freeForNewChatsUntil 无限新会话推广期时，只有基础模型走日额度。
-fn daily_group(funded: &Value, now: i64) -> (Vec<String>, Vec<String>, Option<(String, i64)>) {
+/// - 基础模型 = `defaultModel`（DeepSeek 4.1 Flash 12-14）；
+/// - `muse-ember` 存在且 `freeForNewChatsUntil` 尚未到期时，Ember 走限时无限新会话推广，不占共享日额度；
+/// - `muse-ember` 存在但推广已结束/未配置时，与基础模型共享日额度；
+/// - 地区受限时上游可能只返回基础模型（并带 `availabilityNotice`），此时不能凭空补出 Ember/Gemini。
+fn daily_group(funded: &Value, now: i64) -> (Vec<String>, Vec<String>, Option<(String, i64)>, Vec<String>) {
     let default_model = funded["defaultModel"].as_str().unwrap_or("free");
     let rows = funded["models"].as_array().cloned().unwrap_or_default();
-    let label_of = |id: &str| -> Option<String> {
-        rows.iter().find(|row| row["id"].as_str() == Some(id)).and_then(|row| {
-            let label = text(row, &["label", "name"]);
-            if label.is_empty() { None } else { Some(label) }
-        })
+    let label_of = |row: &Value, fallback: &str| -> String {
+        let label = text(row, &["label", "name"]);
+        if label.is_empty() { fallback.to_string() } else { label }
     };
-    let base_label = label_of(default_model).unwrap_or_else(|| "DeepSeek 4.1 Flash".to_string());
-    let ember_label = label_of("muse-ember").unwrap_or_else(|| "Muse Ember".to_string());
-    let ember_until = rows
+    let base_label = rows
+        .iter()
+        .find(|row| row["id"].as_str() == Some(default_model))
+        .map(|row| label_of(row, "DeepSeek 4.1 Flash"))
+        .unwrap_or_else(|| "DeepSeek 4.1 Flash".to_string());
+    let ember_row = rows
         .iter()
         .find(|row| row["id"].as_str() == Some("muse-ember"))
+        .or_else(|| {
+            rows.iter()
+                .find(|row| row.get("freeForNewChatsUntil").is_some_and(|value| !value.is_null()))
+        });
+    let ember_label = ember_row
+        .map(|row| label_of(row, "Muse Ember"))
+        .unwrap_or_else(|| "Muse Ember".to_string());
+    let ember_until = ember_row
         .and_then(|row| errors::timestamp_ms(&row["freeForNewChatsUntil"]))
         .filter(|at| *at > now);
+    let mut daily_ids = vec![default_model.to_string()];
+    let mut daily_labels = vec![base_label];
+    let mut ember_promo = None;
     if let Some(until) = ember_until {
-        return (
-            vec![default_model.to_string()],
-            vec![base_label],
-            Some((ember_label, until)),
-        );
+        ember_promo = Some((ember_label, until));
+    } else if ember_row.is_some() {
+        daily_ids.push("muse-ember".to_string());
+        daily_labels.push(ember_label);
     }
-    (
-        vec![default_model.to_string(), "muse-ember".to_string()],
-        vec![base_label, ember_label],
-        None,
-    )
+    let mut warnings = Vec::new();
+    let notice = text(funded, &["availabilityNotice"]);
+    if !notice.is_empty() {
+        let message = match notice.as_str() {
+            "ember_region_unavailable" => "Muse Ember / Gemini 在当前出口 IP 所在地区不可用；为该账号配置非香港出口代理后可恢复".to_string(),
+            other => format!("FreeCode 地区提示：{other}"),
+        };
+        warnings.push(message);
+    }
+    (daily_ids, daily_labels, ember_promo, warnings)
 }
 
 fn pool_window(pool: &Value, fallback_key: &str, fallback_label: &str, window: Option<&'static str>) -> Option<WindowSpec> {
@@ -224,7 +243,7 @@ pub fn query(_params: &Value) -> Result<Value> {
         .unwrap_or(&payload);
     let funded = fetch_funded_pools();
     let now = agent2api_wasm_sdk::now();
-    let (daily_ids, daily_labels, ember_promo) = daily_group(&funded, now);
+    let (daily_ids, daily_labels, ember_promo, warnings) = daily_group(&funded, now);
 
     let mut specs: Vec<WindowSpec> = Vec::new();
     if let Some(today) = usage.get("today").filter(|value| value.is_object()) {
@@ -335,6 +354,9 @@ pub fn query(_params: &Value) -> Result<Value> {
     });
     if let Some(tokens) = total_tokens_i64 {
         report["totals"] = json!({ "tokens": tokens, "messages": total_messages_i64 });
+    }
+    if !warnings.is_empty() {
+        report["warnings"] = json!(warnings);
     }
     Ok(report)
 }
