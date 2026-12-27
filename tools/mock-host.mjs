@@ -46,6 +46,9 @@ const upstream = {
   sessionPlan: [],
   catalogPlan: [],
   inferencePlan: [],
+  usagePlan: [],
+  usageRequests: [],
+  emitTrailingZeroUsage: false,
   messageCounter: 0,
   refreshCounter: 1,
   invalidRequests: [],
@@ -89,7 +92,8 @@ function verifyDpop(method, url, headers) {
   const ok = crypto.verify('sha256', Buffer.from(parts[0] + '.' + parts[1]), { key, dsaEncoding: 'ieee-p1363' }, Buffer.from(parts[2], 'base64url'))
   if (!ok) throw new Error('DPoP 签名校验失败')
   if (payload.htm !== method.toUpperCase()) throw new Error('DPoP htm 不匹配')
-  if (payload.htu !== url) throw new Error(`DPoP htu 不匹配：${payload.htu} != ${url}`)
+  const expectedHtu = url.split(/[?#]/)[0]
+  if (payload.htu !== expectedHtu) throw new Error(`DPoP htu 不匹配：${payload.htu} != ${expectedHtu}`)
   if (!Number.isFinite(payload.iat)) throw new Error('DPoP iat 缺失')
   if (typeof payload.jti !== 'string' || !payload.jti) throw new Error('DPoP jti 缺失')
   const auth = headers.authorization || headers.Authorization
@@ -141,9 +145,23 @@ function route(method, url, headers, body) {
     verifyDpop(method, url, headers)
     return routeSession(headers)
   }
-  if (url === 'https://api.freecode.sh/api/workspace/funded-models' && method === 'GET') {
+  const pathOnly = url.split('?')[0]
+  if (pathOnly === 'https://api.freecode.sh/api/workspace/usage' || pathOnly === 'https://auth.freecode.sh/api/workspace/usage') {
     verifyDpop(method, url, headers)
-    upstream.catalogRequests.push({ headers })
+    upstream.usageRequests.push({ url, headers })
+    const planned = plan(upstream.usagePlan)
+    if (planned) return typeof planned === 'function' ? planned(url, headers) : planned
+    return jsonRes(200, {
+      usage: {
+        today: { usedRatio: 0.01, resetsAt: '2026-12-28T00:00:00.000Z' },
+        totals: { tokens: 30900000, messages: 104 },
+        activity: { windowDays: 30, days: [{ day: '2026-12-27', tokens: 30900000, active: true }] },
+      },
+    })
+  }
+  if (pathOnly === 'https://api.freecode.sh/api/workspace/funded-models' && method === 'GET') {
+    verifyDpop(method, url, headers)
+    upstream.catalogRequests.push({ headers, url })
     if (headers['x-freecode-desktop-funded-catalog'] !== '1') {
       upstream.invalidRequests.push('catalog missing funded-catalog header')
     }
@@ -455,6 +473,13 @@ function convertAnthropicEvents(streamState, dataText, finish) {
         break
       case 'message_stop':
         emitUsage()
+        if (upstream.emitTrailingZeroUsage) {
+          emit({
+            id: 'chatcmpl_mock', object: 'chat.completion.chunk', created: Math.floor(now / 1000),
+            model: streamState.model, choices: [],
+            usage: { prompt_tokens: 0, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 0 } },
+          })
+        }
         break
       default:
         break
@@ -1038,6 +1063,132 @@ console.log('\n[11] 缓存命中 token 归一化与自动缓存断点')
   const lastUser = partialSent.messages?.[partialSent.messages.length - 1]
   check(lastUser?.content?.[lastUser.content.length - 1]?.cache_control?.type === 'ephemeral', '已有 system 断点时仍给最后一条 user 补断点')
   eq(JSON.stringify(partialSent).split('cache_control').length - 1, 2, '断点总数为 2（system + last user）')
+}
+
+console.log('\n[11b] 转换后 OpenAI usage 帧的二次零值保护')
+{
+  upstream.emitTrailingZeroUsage = true
+  upstream.inferencePlan.push(() => anthropicCacheZeroDeltaSseResponse('free'))
+  const trailing = callPlugin('conversation', {
+    provider: 'freecode', account: 'acc_1',
+    body: { model: 'free', stream: true, messages: [{ role: 'user', content: 'trail '.repeat(400) }] },
+  })
+  upstream.emitTrailingZeroUsage = false
+  check(trailing.ok, '尾部零值 usage 测试调用成功')
+  const trailUsages = Buffer.concat(trailing.stream.chunks.map((c) => unb64(c))).toString('utf8')
+    .split('\n\n').map((b) => b.replace(/^data: /, '')).filter((b) => b && b !== '[DONE]')
+    .map((b) => JSON.parse(b)).filter((p) => p.usage).map((p) => p.usage)
+  check(trailUsages.length >= 2 && trailUsages.every((u) => u.prompt_tokens_details?.cached_tokens === 1200 && u.cache_creation_input_tokens === 300 && u.prompt_tokens === 1510),
+    '所有下发 usage 帧（含尾部额外零值帧）cached_tokens 均保持 1200', JSON.stringify(trailUsages))
+}
+
+console.log('\n[12] classify 严格四档与地区/配额错误分类')
+{
+  const ALLOWED = new Set(['quota_limited', 'token_expired', 'content_blocked', 'fatal'])
+  const cases = [
+    [401, { error: 'Sign in to continue.' }],
+    [403, { message: 'Forbidden' }],
+    [429, { code: 'model_user_daily_budget_exhausted', message: "You've used your daily allowance.", retryAfterSeconds: 3600 }],
+    [429, { code: 'rate_limited', message: 'You are sending requests faster than Free Code allows. Try again in 30 seconds.' }],
+    [403, { providerCode: 'model_gateway_region_unavailable', code: null, message: "This model isn’t available in your region." }],
+    [409, { providerCode: 'client_update_required', code: null, message: 'This version of Free Code is too old' }],
+    [400, { providerCode: 'model_gateway_content_refused', message: "The model provider's safety filter blocked this request." }],
+    [403, { code: 'device_verification_required' }],
+    [403, { providerCode: 'unsupported_model_route', message: 'This model is not available on your account.' }],
+    [413, { providerCode: 'model_gateway_context_rejected', message: 'This chat is longer than the model can read.' }],
+    [503, { providerCode: 'model_gateway_timeout', message: 'timeout' }],
+    [503, { providerCode: 'model_concurrency_exhausted', retryAfterSeconds: 5 }],
+    [500, {}],
+    [404, { code: 'some_unrecognized_code' }],
+  ]
+  let allValid = true
+  for (const [status, body] of cases) {
+    const r = callPlugin('classify', { status, body })
+    if (!r.ok || !r.result || !ALLOWED.has(r.result.kind)) { allValid = false; fail(`classify 合法 status=${status}`, JSON.stringify(r)) }
+    const c = r.result
+    if (c.kind === 'quota_limited') {
+      if (!(c.status === 429 && typeof c.message === 'string' && 'reset_at' in c && 'upstream_code' in c)) allValid = false
+    } else if (c.kind === 'token_expired') {
+      if (!(typeof c.message === 'string' && c.message.length > 0)) allValid = false
+    } else if (c.kind === 'content_blocked' || c.kind === 'fatal') {
+      if (!(Number.isInteger(c.status) && c.status >= 400 && c.status < 600 && c.status !== 499 && typeof c.message === 'string' && 'upstream_code' in c)) allValid = false
+    }
+  }
+  check(allValid, `全部 ${cases.length} 组 classify 输出严格符合 proto::ErrorClass 四档结构`)
+
+  // 地区限制：上游 403 原样走宿主 provider_http → classify 链路。
+  upstream.inferencePlan.push(() => jsonRes(403, { error: { code: 'model_gateway_region_unavailable', message: "This model isn’t available in your region. Choose another model to continue." } }))
+  const regionErr = callPlugin('conversation', {
+    provider: 'freecode', account: 'acc_1',
+    body: { model: 'gemini-neon', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+  })
+  check(!regionErr.ok && regionErr.error?.code === 'model_gateway_region_unavailable', '地区错误保留上游 code 作为 providerCode', JSON.stringify(regionErr.error))
+  check(regionErr.error?.message?.includes('代理') && regionErr.error?.message?.includes('非香港'), '地区错误文案提示非香港代理')
+  const regionClass = callPlugin('classify', {
+    status: 403,
+    body: { message: regionErr.error.message, code: null, providerCode: regionErr.error.code },
+  }).result
+  eq(regionClass.kind, 'fatal', '地区错误 classify 为 fatal（配 unsupported 规则换号）')
+  check(regionClass.message.includes('非香港'), '地区错误 classify 文案提示非香港出口')
+
+  // 日额度耗尽：带 retryAfterSeconds → quota_limited + 精确 reset_at。
+  upstream.inferencePlan.push(() => jsonRes(429, { code: 'model_user_daily_budget_exhausted', message: "You've used your daily allowance.", retryAfterSeconds: 3600 }))
+  const quotaErr = callPlugin('conversation', {
+    provider: 'freecode', account: 'acc_1',
+    body: { model: 'free', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+  })
+  check(!quotaErr.ok && quotaErr.error?.code === 'model_user_daily_budget_exhausted', '日额度耗尽保留上游 code')
+  check(typeof quotaErr.error?.reset_at === 'number' && quotaErr.error.reset_at > now + 3500_000, '日额度耗尽 reset_at 来自 retryAfterSeconds', String(quotaErr.error?.reset_at))
+  const quotaClass = callPlugin('classify', {
+    status: 429,
+    body: { message: quotaErr.error.message, providerCode: quotaErr.error.code, resetAt: quotaErr.error.reset_at },
+  }).result
+  eq(quotaClass.kind, 'quota_limited', '日额度耗尽 classify 为 quota_limited')
+  eq(quotaClass.status, 429, 'quota_limited status = 429')
+  eq(quotaClass.reset_at, quotaErr.error.reset_at, 'quota_limited 透传 reset_at')
+
+  // 401 裸错误：classify 为 token_expired 而不是 auth。
+  const authClass = callPlugin('classify', { status: 401, body: { providerCode: 'authentication_required', message: 'Sign in to continue.' } }).result
+  eq(authClass.kind, 'token_expired', '401 classify 为 token_expired')
+}
+
+console.log('\n[13] usage.query 配额查询（与 account/usage 页面同源）')
+{
+  eq(callPlugin('init').result[0].capabilities.usage, true, 'capabilities.usage = true')
+  eq(callPlugin('init').result[0].account_features.usage, true, 'account_features.usage = true')
+  upstream.usageRequests.length = 0
+  const r = callPlugin('usage.query', { provider: 'freecode', account: 'acc_1' })
+  check(r.ok, 'usage.query 成功', r.ok ? '' : JSON.stringify(r.error))
+  const u = r.result || {}
+  eq(u.unit, '%', 'unit = %')
+  eq(u.windows?.length, 1, '默认 mock 只有今日共享窗口')
+  eq(u.windows?.[0]?.remainingPercent, 99, 'usedRatio=0.01 → 99% 剩余')
+  eq(u.windows?.[0]?.resetsAt, Date.parse('2026-12-28T00:00:00.000Z'), 'resetsAt ISO 精确转毫秒')
+  eq(u.available, 99, 'available = 99')
+  check(Array.isArray(u.quotaSources) && u.quotaSources.length === 1, 'quotaSources 非空供限额/排序使用')
+  check(u.wallets?.some((w) => w.balance === 30900000), 'wallets 含近 30 天 token 读数')
+  check(upstream.usageRequests.length >= 1 && upstream.usageRequests[0].url.includes('/api/workspace/usage'), '请求 /api/workspace/usage 带 DPoP')
+
+  // 带 promotion + astraPromotion + Ember 推广期（Ember 无限新会话不占日额度）。
+  upstream.usagePlan.push(jsonRes(200, { usage: { today: { usedRatio: 0.25, resetsAt: '2026-12-28T00:00:00Z' }, totals: { tokens: 1000, messages: 4 } } }))
+  upstream.catalogPlan.push(jsonRes(200, {
+    defaultModel: 'free',
+    models: [
+      { id: 'free', label: 'DeepSeek 4.1 Flash 12-14' },
+      { id: 'muse-ember', label: 'Muse Ember 1.1', freeForNewChatsUntil: '2099-01-01T00:00:00Z' },
+    ],
+    promotion: { model: 'gemini-neon', label: 'Gemini Helium', usedRatio: 0, available: true, resetsAt: '2027-01-03T00:00:00Z' },
+    astraPromotion: { model: 'gpt-astra', label: 'GPT-6.3 Astra', usedRatio: 0.5, available: true, resetsAt: '2027-01-15T00:00:00Z' },
+  }))
+  const r2 = callPlugin('usage.query', { provider: 'freecode', account: 'acc_1' })
+  check(r2.ok, '含推广池的 usage.query 成功', r2.ok ? '' : JSON.stringify(r2.error))
+  const u2 = r2.result || {}
+  eq(u2.windows?.length, 4, '日额度 + Gemini + Astra + Ember 限时无限 共 4 个窗口')
+  eq(u2.windows?.[0]?.label, '每日额度（DeepSeek 4.1 Flash 12-14）', 'Ember 推广期时不计入共享日额度标题')
+  eq(u2.windows?.[1]?.remainingPercent, 100, 'Gemini 100% 剩余')
+  eq(u2.windows?.[2]?.remainingPercent, 50, 'Astra 50% 剩余')
+  eq(u2.windows?.[3]?.unlimited, true, 'Ember 限时无限窗口 unlimited = true')
+  eq(u2.available, 50, 'available 取非无限窗口最低剩余比例 50')
 }
 
 console.log('')
