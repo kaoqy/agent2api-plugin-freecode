@@ -295,8 +295,10 @@ let pendingReply = null
 let hostCalls = []
 let memoryState = null
 
-function stateKey(scope) {
-  return scope === 'login' ? `login:${currentFlow}` : scope
+function stateKey(scope, params) {
+  if (scope === 'login') return `login:${currentFlow}`
+  if (scope === 'conversation' && params?.conversation) return `conversation:${params.conversation}`
+  return scope
 }
 
 function accountUpdate(params) {
@@ -435,14 +437,14 @@ function handleHost(method, params) {
       stream.chunks.push(unb64(params.data || ''))
       return null
     case 'state.get': {
-      const key = `${stateKey(params.scope)}:${params.key}`
+      const key = `${stateKey(params.scope, params)}:${params.key}`
       const entry = pluginStates.get(key)
       return entry
         ? { revision: entry.revision, schema: entry.schema, value: entry.value, compatible: entry.schema === params.schema }
         : { revision: 0, schema: params.schema, value: null, compatible: true }
     }
     case 'state.compare_exchange': {
-      const key = `${stateKey(params.scope)}:${params.key}`
+      const key = `${stateKey(params.scope, params)}:${params.key}`
       const entry = pluginStates.get(key)
       const revision = entry ? entry.revision : 0
       if (revision !== params.revision) return { updated: false, revision }
@@ -845,6 +847,23 @@ console.log('\n[10] 会话复用与每账号并发租约')
   eq(leases.length, 3, '对话结束后释放租约并保留 3 个既有租约')
   eq(leases.map((x) => x.id).sort(), ['pre-1', 'pre-2', 'pre-3'], '既有租约未被破坏')
   pluginStates.delete('account:freecode-concurrency')
+
+  // 无 session 时：按首条用户消息哈希区分对话，同一对话后续轮次复用。
+  upstream.inferenceRequests.length = 0
+  const bodyA1 = { model: 'free', stream: true, messages: [{ role: 'user', content: '第一个对话' }] }
+  const bodyA2 = { model: 'free', stream: true, messages: [
+    { role: 'user', content: '第一个对话' }, { role: 'assistant', content: '好的' }, { role: 'user', content: '继续' },
+  ] }
+  const bodyB1 = { model: 'free', stream: true, messages: [{ role: 'user', content: '第二个对话' }] }
+  check(callPlugin('conversation', { provider: 'freecode', account: 'acc_1', body: bodyA1 }).ok, '无 session 对话 A1 成功')
+  check(callPlugin('conversation', { provider: 'freecode', account: 'acc_1', body: bodyA2 }).ok, '无 session 对话 A2 成功')
+  check(callPlugin('conversation', { provider: 'freecode', account: 'acc_1', body: bodyB1 }).ok, '无 session 对话 B1 成功')
+  const n1 = upstream.inferenceRequests[0]?.headers || {}
+  const n2 = upstream.inferenceRequests[1]?.headers || {}
+  const n3 = upstream.inferenceRequests[2]?.headers || {}
+  check(n1['x-freecode-conversation'] && n1['x-freecode-conversation'] === n2['x-freecode-conversation'], '无 session 同一对话（首条用户消息相同）复用 conversation id')
+  check(n1['x-freecode-conversation-created-at'] === n2['x-freecode-conversation-created-at'], '无 session 同一对话 created-at 稳定')
+  check(n3['x-freecode-conversation'] !== n1['x-freecode-conversation'], '无 session 不同首条用户消息使用不同 conversation id')
 }
 
 console.log('')
