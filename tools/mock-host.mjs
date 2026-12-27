@@ -945,7 +945,7 @@ console.log('\n[11] 缓存命中 token 归一化与自动缓存断点')
   eq(usage?.completion_tokens, 7, 'camelCase output 归一化为 completion_tokens')
   const sent = upstream.inferenceRequests[0]?.body || {}
   check(sent.system?.[0]?.cache_control?.type === 'ephemeral', '无断点时自动给 system 加缓存断点')
-  check(sent.tools?.[sent.tools.length - 1]?.cache_control?.type === 'ephemeral', '无断点时自动给 tools 加缓存断点')
+  check(sent.tools?.[sent.tools.length - 1]?.cache_control === undefined, '自动断点不额外挂在 tools 上（由 system/user 前缀覆盖）')
   const sentUser = sent.messages?.[sent.messages.length - 1]
   check(sentUser?.content?.[sentUser.content.length - 1]?.cache_control?.type === 'ephemeral', '无断点时自动给最后一条 user 消息加缓存断点')
 
