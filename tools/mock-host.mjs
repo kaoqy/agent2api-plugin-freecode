@@ -1189,6 +1189,20 @@ console.log('\n[13] usage.query 配额查询（与 account/usage 页面同源）
   eq(u2.windows?.[2]?.remainingPercent, 50, 'Astra 50% 剩余')
   eq(u2.windows?.[3]?.unlimited, true, 'Ember 限时无限窗口 unlimited = true')
   eq(u2.available, 50, 'available 取非无限窗口最低剩余比例 50')
+
+  // 地区受限：funded-models 只返回基础模型并带 availabilityNotice（真实香港出口形态）。
+  upstream.usagePlan.push(jsonRes(200, { usage: { today: { usedRatio: 0.012324833333333333, resetsAt: '2026-12-28T02:34:37.574Z' }, totals: { tokens: 30925931, messages: 104 } } }))
+  upstream.catalogPlan.push(jsonRes(200, {
+    availabilityNotice: 'ember_region_unavailable',
+    defaultModel: 'free',
+    models: [{ id: 'free', label: 'DeepSeek 4.1 Flash 12-14' }],
+  }))
+  const r3 = callPlugin('usage.query', { provider: 'freecode', account: 'acc_1' })
+  check(r3.ok, '地区受限 usage.query 成功', r3.ok ? '' : JSON.stringify(r3.error))
+  const u3 = r3.result || {}
+  eq(u3.windows?.length, 1, '地区受限时只有每日额度窗口（不伪造 Ember/Gemini）')
+  eq(u3.windows?.[0]?.label, '每日额度（DeepSeek 4.1 Flash 12-14）', '地区受限日额度标题只含基础模型')
+  check(u3.warnings?.some((w) => w.includes('非香港')), '地区受限 warnings 提示非香港代理')
 }
 
 console.log('')
