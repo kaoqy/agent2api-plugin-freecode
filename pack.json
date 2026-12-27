@@ -2,7 +2,7 @@
   "id": "agent2api-wasm-freecode",
   "name": "FreeCode",
   "description": "接入 freecode.sh：设备码登录、自动续期、模型目录、日额度与模型推广配额查询、前缀缓存与 Anthropic Messages 对话。",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "protocol": 1,
   "license": "AGPL-3.0-only",
   "providers": [
