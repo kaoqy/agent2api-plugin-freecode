@@ -103,9 +103,11 @@ impl Jwk {
             "alg": "ES256",
             "jwk": { "kty": self.kty, "crv": self.crv, "x": self.x, "y": self.y }
         });
+        // RFC 9449 与桌面端 Eye() 一致：htu 只含 origin + pathname，去掉 query / fragment。
+        let htu = url.split(|c| c == '?' || c == '#').next().unwrap_or(url);
         let mut payload = json!({
             "htm": method.to_ascii_uppercase(),
-            "htu": url,
+            "htu": htu,
             "iat": (agent2api_wasm_sdk::now() / 1000).max(0),
             "jti": uuid_v4()?
         });
