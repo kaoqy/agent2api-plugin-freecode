@@ -816,6 +816,37 @@ console.log('\n[9] 错误输入与安全边界')
   eq(upstream.invalidRequests, [], '整个测试期间无非法上游请求')
 }
 
+console.log('\n[10] 会话复用与每账号并发租约')
+{
+  // 预置 3 个租约：插件应占用第 4 个槽位，结束后释放回 3 个，且不破坏既有租约。
+  pluginStates.set('account:freecode-concurrency', {
+    revision: 7, schema: 1,
+    value: { leases: [
+      { id: 'pre-1', expires_at: now + 60_000 },
+      { id: 'pre-2', expires_at: now + 60_000 },
+      { id: 'pre-3', expires_at: now + 60_000 },
+    ] },
+  })
+  upstream.inferenceRequests.length = 0
+  const body = { model: 'free', stream: true, messages: [{ role: 'user', content: 'lease' }] }
+  const r1 = callPlugin('conversation', { provider: 'freecode', account: 'acc_1', session: 'session-A', body })
+  check(r1.ok, '带预置租约的对话成功', r1.ok ? '' : JSON.stringify(r1.error))
+  const r2 = callPlugin('conversation', { provider: 'freecode', account: 'acc_1', session: 'session-A', body })
+  check(r2.ok, '同 session 第二次对话成功')
+  const r3 = callPlugin('conversation', { provider: 'freecode', account: 'acc_1', session: 'session-B', body })
+  check(r3.ok, '不同 session 对话成功')
+  const h1 = upstream.inferenceRequests[0]?.headers || {}
+  const h2 = upstream.inferenceRequests[1]?.headers || {}
+  const h3 = upstream.inferenceRequests[2]?.headers || {}
+  check(h1['x-freecode-conversation'] && h1['x-freecode-conversation'] === h2['x-freecode-conversation'], '同 session 复用 conversation id')
+  check(h1['x-freecode-conversation-created-at'] === h2['x-freecode-conversation-created-at'], '同 session created-at 稳定')
+  check(h3['x-freecode-conversation'] !== h1['x-freecode-conversation'], '不同 session 使用不同 conversation id')
+  const leases = pluginStates.get('account:freecode-concurrency')?.value?.leases || []
+  eq(leases.length, 3, '对话结束后释放租约并保留 3 个既有租约')
+  eq(leases.map((x) => x.id).sort(), ['pre-1', 'pre-2', 'pre-3'], '既有租约未被破坏')
+  pluginStates.delete('account:freecode-concurrency')
+}
+
 console.log('')
 if (failed > 0) {
   console.error(`✗ ${failed} 项测试失败`)
