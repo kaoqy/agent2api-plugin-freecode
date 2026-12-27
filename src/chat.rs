@@ -126,7 +126,8 @@ fn has_cache_control(value: &Value) -> bool {
     }
 }
 
-/// 客户端没有显式给 cache_control 断点时，给长上下文的稳定前缀补上断点，
+/// 客户端没有显式给 cache_control 断点时，给长上下文的稳定前缀补上断点：
+/// system 末尾 + 最后一条 user 消息（覆盖 system/tools/历史前缀），
 /// 让上游真正返回 cache_read_input_tokens（否则全部按未缓存输入计费）。
 fn ensure_cache_control(body: &mut Value) {
     if has_cache_control(body) {
@@ -156,15 +157,6 @@ fn ensure_cache_control(body: &mut Value) {
                 }
             }
             _ => {}
-        }
-    }
-    if let Some(tools) = object.get_mut("tools").and_then(Value::as_array_mut) {
-        if let Some(last) = tools
-            .iter_mut()
-            .rev()
-            .find(|tool| tool.is_object() && tool.get("cache_control").is_none())
-        {
-            last["cache_control"] = cache.clone();
         }
     }
     if let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) {
