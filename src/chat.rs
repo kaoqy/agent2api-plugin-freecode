@@ -50,19 +50,52 @@ fn is_runs_busy(message: &str) -> bool {
     lower.contains("all runs are busy") || lower.contains("wait for a reply to finish")
 }
 
+/// 没有宿主 session 时的会话键：用首条用户消息的哈希区分不同对话，
+/// 避免同一账号下的多个对话共用 `account-default` 导致前缀缓存互相覆盖。
+/// 同一对话后续轮次的首条用户消息不变，因此键保持稳定。
+fn first_user_fingerprint(body: &Value, account: &str) -> Option<String> {
+    for message in body["messages"].as_array()? {
+        if message["role"].as_str() != Some("user") {
+            continue;
+        }
+        let text = match &message["content"] {
+            Value::String(text) => text.clone(),
+            Value::Array(blocks) => {
+                let mut out = String::new();
+                for block in blocks {
+                    if block["type"].as_str() == Some("text") {
+                        if let Some(text) = block["text"].as_str() {
+                            out.push_str(text);
+                        }
+                    }
+                }
+                out
+            }
+            _ => String::new(),
+        };
+        if text.is_empty() {
+            continue;
+        }
+        return Some(sha256_hex(&format!("freecode:first-user:v1\u{0}{account}\u{0}{text}")));
+    }
+    None
+}
+
 /// 从宿主会话标识派生稳定的上游 conversation id / created-at。
 ///
 /// 宿主 `conversation` 参数来自客户端会话头（x-session-id、prompt_cache_key、
 /// Claude Code metadata.user_id 等）；没有会话标识时退化为每账号一个默认会话，
 /// 让普通 OpenAI SDK 客户端也能命中前缀缓存。状态保存在宿主 conversation scope，
 /// 只写一次 created_at，后续请求只读。
-fn conversation_for(params: &Value) -> (String, i64) {
+fn conversation_for(params: &Value, fallback_key: Option<&str>) -> (String, i64) {
     let session = params["session"].as_str().unwrap_or("").trim();
     let account = params["account"].as_str().unwrap_or("");
-    let key = if session.is_empty() {
-        "account-default".to_string()
-    } else {
+    let key = if !session.is_empty() {
         sha256_hex(&format!("freecode:session:v1\u{0}{session}"))
+    } else if let Some(fallback) = fallback_key.filter(|key| !key.is_empty()) {
+        fallback.to_string()
+    } else {
+        "account-default".to_string()
     };
     let digest = sha256(format!("freecode:conversation:v1\u{0}{account}\u{0}{key}").as_bytes());
     let id = uuid_from_bytes(digest[..16].to_vec());
@@ -347,6 +380,7 @@ pub fn forward(mut params: Value) -> Result<()> {
         return Err(Error::http(400, "FreeCode 模型名无效"));
     }
     let model = raw_model.to_string();
+    let fallback_key = first_user_fingerprint(&original, &account_id);
     original["stream"] = json!(true);
     let mut body = protocol::request("anthropic", &original, &wire_model)?;
     drop(original);
@@ -356,7 +390,10 @@ pub fn forward(mut params: Value) -> Result<()> {
     object.insert("stream".to_string(), json!(true));
     object.insert("model".to_string(), json!(wire_model));
 
-    let conversation = conversation_for(&json!({ "session": session, "account": account_id }));
+    let conversation = conversation_for(
+        &json!({ "session": session, "account": account_id }),
+        fallback_key.as_deref(),
+    );
     let version = config::client_version();
 
     // 同账号最多 4 个在途 run；超出在这里排队，避免上游 429 All runs are busy。
