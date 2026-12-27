@@ -262,6 +262,34 @@ function anthropicCacheAliasSseResponse(model) {
   return response(200, { 'content-type': 'text/event-stream; charset=utf-8' }, Buffer.from(text, 'utf8'))
 }
 
+function anthropicCacheZeroDeltaSseResponse(model) {
+  const events = [
+    ['message_start', { type: 'message_start', message: { id: 'msg_cache_zero', type: 'message', role: 'assistant', model, content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 1200, cache_creation_input_tokens: 300 } } }],
+    ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
+    ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'zero delta' } }],
+    ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+    ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { input_tokens: 0, output_tokens: 45, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } }],
+    ['message_stop', { type: 'message_stop' }],
+  ]
+  let text = ''
+  for (const [name, data] of events) text += `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`
+  return response(200, { 'content-type': 'text/event-stream; charset=utf-8' }, Buffer.from(text, 'utf8'))
+}
+
+function anthropicCacheNestedSseResponse(model) {
+  const events = [
+    ['message_start', { type: 'message_start', message: { id: 'msg_nested', type: 'message', role: 'assistant', model, content: [], stop_reason: null, usage: { input: 10, output: 0, prompt_tokens_details: { cached_tokens: 1200 }, cache_creation: { ephemeral_5m_input_tokens: 200, ephemeral_1h_input_tokens: 100 } } } }],
+    ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
+    ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'nested' } }],
+    ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+    ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output: 45 } }],
+    ['message_stop', { type: 'message_stop' }],
+  ]
+  let text = ''
+  for (const [name, data] of events) text += `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`
+  return response(200, { 'content-type': 'text/event-stream; charset=utf-8' }, Buffer.from(text, 'utf8'))
+}
+
 /* ───────── 宿主设置 schema 校验（与 Agent2API provider_settings/schema.rs 对齐） ───────── */
 function validateSettingsSchema(schema) {
   if (!schema || schema.version !== 1) throw new Error('设置 schema.version 必须为 1')
@@ -966,6 +994,50 @@ console.log('\n[11] 缓存命中 token 归一化与自动缓存断点')
   const explicitBody = upstream.inferenceRequests[1]?.body || {}
   eq(JSON.stringify(explicitBody).split('cache_control').length - 1, 1, '客户端已有断点时插件不额外注入')
   eq(explicitBody.tools?.[explicitBody.tools.length - 1]?.cache_control, undefined, '显式断点时不改 tools')
+
+  // message_start 报真实缓存、message_delta 用 0 占位：必须保留 message_start 的正数。
+  upstream.inferenceRequests.length = 0
+  upstream.inferencePlan.push(() => anthropicCacheZeroDeltaSseResponse('free'))
+  const zeroCall = callPlugin('conversation', {
+    provider: 'freecode', account: 'acc_1',
+    body: { model: 'free', stream: true, messages: [{ role: 'user', content: 'zero delta '.repeat(400) }] },
+  })
+  check(zeroCall.ok, 'message_delta 占位 0 的对话成功', zeroCall.ok ? '' : JSON.stringify(zeroCall.error))
+  const zeroText = Buffer.concat(zeroCall.stream.chunks.map((c) => unb64(c))).toString('utf8')
+  const zeroUsage = zeroText.split('\n\n').map((b) => b.replace(/^data: /, '')).filter((b) => b && b !== '[DONE]').map((b) => JSON.parse(b)).find((p) => p.usage)?.usage
+  eq(zeroUsage?.prompt_tokens, 1510, '占位 0 不覆盖 message_start 的缓存命中（输入总量 10+1200+300）')
+  eq(zeroUsage?.prompt_tokens_details?.cached_tokens, 1200, '占位 0 不覆盖 cached_tokens')
+  eq(zeroUsage?.cache_creation_input_tokens, 300, '占位 0 不覆盖 cache_creation_input_tokens')
+  eq(zeroUsage?.completion_tokens, 45, '最终 output_tokens 45')
+
+  // 嵌套别名 + 分项 cache_creation 汇总。
+  upstream.inferencePlan.push(() => anthropicCacheNestedSseResponse('free'))
+  const nestedCall = callPlugin('conversation', {
+    provider: 'freecode', account: 'acc_1',
+    body: { model: 'free', stream: true, messages: [{ role: 'user', content: 'nested '.repeat(400) }] },
+  })
+  check(nestedCall.ok, '嵌套别名 usage 对话成功')
+  const nestedText = Buffer.concat(nestedCall.stream.chunks.map((c) => unb64(c))).toString('utf8')
+  const nestedUsage = nestedText.split('\n\n').map((b) => b.replace(/^data: /, '')).filter((b) => b && b !== '[DONE]').map((b) => JSON.parse(b)).find((p) => p.usage)?.usage
+  eq(nestedUsage?.prompt_tokens, 1510, '嵌套 prompt_tokens_details.cached_tokens 与分项 cache_creation 归一')
+  eq(nestedUsage?.prompt_tokens_details?.cached_tokens, 1200, '嵌套 cached_tokens 归一')
+  eq(nestedUsage?.cache_creation_input_tokens, 300, '分项 cache_creation 汇总为 300')
+
+  // 已有 system 断点但最后一条 user 没有断点：补一个，使整段对话历史可缓存。
+  upstream.inferencePlan.push(() => anthropicSseResponse('free'))
+  const partial = callPlugin('conversation', {
+    provider: 'freecode', account: 'acc_1',
+    body: {
+      model: 'free', stream: true,
+      system: [{ type: 'text', text: '系统提示'.repeat(800), cache_control: { type: 'ephemeral' } }],
+      messages: [{ role: 'user', content: '较长上下文'.repeat(800) }],
+    },
+  })
+  check(partial.ok, '已有 system 断点的请求成功')
+  const partialSent = upstream.inferenceRequests[upstream.inferenceRequests.length - 1]?.body || {}
+  const lastUser = partialSent.messages?.[partialSent.messages.length - 1]
+  check(lastUser?.content?.[lastUser.content.length - 1]?.cache_control?.type === 'ephemeral', '已有 system 断点时仍给最后一条 user 补断点')
+  eq(JSON.stringify(partialSent).split('cache_control').length - 1, 2, '断点总数为 2（system + last user）')
 }
 
 console.log('')
