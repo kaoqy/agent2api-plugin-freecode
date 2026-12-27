@@ -248,6 +248,20 @@ function anthropicSseResponse(model) {
   return response(200, { 'content-type': 'text/event-stream; charset=utf-8' }, Buffer.concat(pieces))
 }
 
+function anthropicCacheAliasSseResponse(model) {
+  const events = [
+    ['message_start', { type: 'message_start', message: { id: 'msg_cache', type: 'message', role: 'assistant', model, content: [], stop_reason: null, usage: { input: 100, output: 0, cacheRead: 40000, cacheWrite: 500 } } }],
+    ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
+    ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'cache ok' } }],
+    ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+    ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output: 7 } }],
+    ['message_stop', { type: 'message_stop' }],
+  ]
+  let text = ''
+  for (const [name, data] of events) text += `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`
+  return response(200, { 'content-type': 'text/event-stream; charset=utf-8' }, Buffer.from(text, 'utf8'))
+}
+
 /* ───────── 宿主设置 schema 校验（与 Agent2API provider_settings/schema.rs 对齐） ───────── */
 function validateSettingsSchema(schema) {
   if (!schema || schema.version !== 1) throw new Error('设置 schema.version 必须为 1')
@@ -341,7 +355,7 @@ function readHttp(params) {
 }
 
 function openStream() {
-  return { id: `conv_${++upstream.messageCounter}`, model: '', buffer: '' }
+  return { id: `conv_${++upstream.messageCounter}`, model: '', buffer: '', usage: {} }
 }
 
 function convertAnthropicEvents(streamState, dataText, finish) {
@@ -357,6 +371,35 @@ function convertAnthropicEvents(streamState, dataText, finish) {
     model: streamState.model,
     choices: [{ index: 0, delta, finish_reason: finishReason }],
   })
+  const mergeUsage = (usage) => {
+    if (!usage || typeof usage !== 'object') return
+    for (const key of ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']) {
+      if (usage[key] !== undefined && usage[key] !== null) streamState.usage[key] = Number(usage[key]) || 0
+    }
+  }
+  const emitUsage = () => {
+    const u = streamState.usage
+    if (!u || Object.keys(u).length === 0) return
+    const input = Number(u.input_tokens || 0)
+    const output = Number(u.output_tokens || 0)
+    const cacheRead = Number(u.cache_read_input_tokens || 0)
+    const cacheWrite = Number(u.cache_creation_input_tokens || 0)
+    const prompt = input + cacheRead + cacheWrite
+    emit({
+      id: 'chatcmpl_mock',
+      object: 'chat.completion.chunk',
+      created: Math.floor(now / 1000),
+      model: streamState.model,
+      choices: [],
+      usage: {
+        prompt_tokens: prompt,
+        completion_tokens: output,
+        total_tokens: prompt + output,
+        prompt_tokens_details: { cached_tokens: cacheRead },
+        cache_creation_input_tokens: cacheWrite,
+      },
+    })
+  }
   const handleEvent = (block) => {
     const dataLines = block.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart())
     if (dataLines.length === 0) return
@@ -365,6 +408,7 @@ function convertAnthropicEvents(streamState, dataText, finish) {
     const event = JSON.parse(raw)
     switch (event.type) {
       case 'message_start':
+        mergeUsage(event.message?.usage)
         break
       case 'content_block_start':
         if (event.content_block?.type === 'tool_use') {
@@ -378,7 +422,11 @@ function convertAnthropicEvents(streamState, dataText, finish) {
         }
         break
       case 'message_delta':
+        mergeUsage(event.usage)
         emit(chunk({}, event.delta?.stop_reason === 'tool_use' ? 'tool_calls' : event.delta?.stop_reason === 'max_tokens' ? 'length' : 'stop'))
+        break
+      case 'message_stop':
+        emitUsage()
         break
       default:
         break
@@ -748,7 +796,7 @@ console.log('\n[7] 上游 JSON 非流式回退与错误语义')
     model: 'free',
     content: [{ type: 'text', text: '整段回答' }, { type: 'tool_use', id: 'toolu_j', name: 'lookup', input: { q: 'x' } }],
     stop_reason: 'tool_use',
-    usage: { input_tokens: 5, output_tokens: 3 },
+    usage: { input_tokens: 5, output_tokens: 3, cache_read_input_tokens: 100, cache_creation_input_tokens: 20 },
   })
   upstream.inferencePlan.push(jsonResp)
   const result = callPlugin('conversation', {
@@ -759,6 +807,10 @@ console.log('\n[7] 上游 JSON 非流式回退与错误语义')
   check(result.ok, 'JSON 响应转换成功', result.ok ? '' : JSON.stringify(result.error))
   const text = Buffer.concat(result.stream.chunks.map((c) => unb64(c))).toString('utf8')
   check(text.includes('整段回答') && text.includes('toolu_j') && text.includes('[DONE]'), 'JSON 回退输出文本/工具/[DONE]')
+  const jsonUsage = text.split('\n\n').map((b) => b.replace(/^data: /, '')).filter((b) => b && b !== '[DONE]').map((b) => JSON.parse(b)).find((p) => p.usage)?.usage
+  eq(jsonUsage?.prompt_tokens, 125, 'JSON 回退 usage 输入总量含缓存')
+  eq(jsonUsage?.prompt_tokens_details?.cached_tokens, 100, 'JSON 回退 usage 返回缓存命中 token')
+  eq(jsonUsage?.cache_creation_input_tokens, 20, 'JSON 回退 usage 返回缓存写入 token')
 
   upstream.inferencePlan.push(jsonRes(409, { error: { code: 'client_update_required', message: 'old client' } }))
   const refused = callPlugin('conversation', {
@@ -864,6 +916,56 @@ console.log('\n[10] 会话复用与每账号并发租约')
   check(n1['x-freecode-conversation'] && n1['x-freecode-conversation'] === n2['x-freecode-conversation'], '无 session 同一对话（首条用户消息相同）复用 conversation id')
   check(n1['x-freecode-conversation-created-at'] === n2['x-freecode-conversation-created-at'], '无 session 同一对话 created-at 稳定')
   check(n3['x-freecode-conversation'] !== n1['x-freecode-conversation'], '无 session 不同首条用户消息使用不同 conversation id')
+}
+
+console.log('\n[11] 缓存命中 token 归一化与自动缓存断点')
+{
+  // 上游用 camelCase（input/cacheRead/cacheWrite）上报 usage，插件应归一化并让宿主转换器输出 cached_tokens。
+  upstream.inferenceRequests.length = 0
+  upstream.inferencePlan.push(() => anthropicCacheAliasSseResponse('free'))
+  const bigSystem = '系统提示'.repeat(1200)
+  const call = callPlugin('conversation', {
+    provider: 'freecode',
+    account: 'acc_1',
+    body: {
+      model: 'free',
+      stream: true,
+      system: bigSystem,
+      messages: [{ role: 'user', content: '较长上下文'.repeat(1000) }],
+      tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: {} } } }],
+    },
+  })
+  check(call.ok, '带缓存 usage 的对话成功', call.ok ? '' : JSON.stringify(call.error))
+  const text = Buffer.concat(call.stream.chunks.map((c) => unb64(c))).toString('utf8')
+  const payloads = text.split('\n\n').map((b) => b.replace(/^data: /, '')).filter((b) => b && b !== '[DONE]').map((b) => JSON.parse(b))
+  const usage = payloads.find((p) => p.usage)?.usage
+  eq(usage?.prompt_tokens, 40600, 'camelCase usage 归一化后 prompt_tokens 含缓存')
+  eq(usage?.prompt_tokens_details?.cached_tokens, 40000, 'camelCase cacheRead 归一化为 cached_tokens')
+  eq(usage?.cache_creation_input_tokens, 500, 'camelCase cacheWrite 归一化为 cache_creation_input_tokens')
+  eq(usage?.completion_tokens, 7, 'camelCase output 归一化为 completion_tokens')
+  const sent = upstream.inferenceRequests[0]?.body || {}
+  check(sent.system?.[0]?.cache_control?.type === 'ephemeral', '无断点时自动给 system 加缓存断点')
+  check(sent.tools?.[sent.tools.length - 1]?.cache_control?.type === 'ephemeral', '无断点时自动给 tools 加缓存断点')
+  const sentUser = sent.messages?.[sent.messages.length - 1]
+  check(sentUser?.content?.[sentUser.content.length - 1]?.cache_control?.type === 'ephemeral', '无断点时自动给最后一条 user 消息加缓存断点')
+
+  // 客户端已显式提供 cache_control 时不再追加断点。
+  upstream.inferencePlan.push(() => anthropicSseResponse('free'))
+  const explicit = callPlugin('conversation', {
+    provider: 'freecode',
+    account: 'acc_1',
+    body: {
+      model: 'free',
+      stream: true,
+      system: bigSystem,
+      messages: [{ role: 'user', content: [{ type: 'text', text: '已有断点', cache_control: { type: 'ephemeral' } }] }],
+      tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: {} } } }],
+    },
+  })
+  check(explicit.ok, '显式断点请求成功')
+  const explicitBody = upstream.inferenceRequests[1]?.body || {}
+  eq(JSON.stringify(explicitBody).split('cache_control').length - 1, 1, '客户端已有断点时插件不额外注入')
+  eq(explicitBody.tools?.[explicitBody.tools.length - 1]?.cache_control, undefined, '显式断点时不改 tools')
 }
 
 console.log('')
