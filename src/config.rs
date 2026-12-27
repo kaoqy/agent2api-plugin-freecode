@@ -88,7 +88,7 @@ pub fn schema() -> Value {
                 "empty_is_default": true,
                 "max_length": 64,
                 "pattern": "^[A-Za-z0-9_/+-]*$",
-                "description": format!("仅用于 x-freecode-timezone 请求头；留空使用 {DEFAULT_TIMEZONE}。")
+                "description": format!("仅用于 x-freecode-timezone 请求头；留空使用 {DEFAULT_TIMEZONE}。使用非香港代理访问 Gemini 模型时可同步改为目标地区时区（如 America/Los_Angeles、Asia/Tokyo）。")
             }
         ]
     })
