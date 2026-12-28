@@ -22,6 +22,7 @@ use crate::crypto::{sha256, sha256_hex, text, uuid_from_bytes};
 use crate::errors;
 
 const CONVERSATION_TTL_MS: i64 = 86_400_000;
+const CACHE_ESTIMATE_TTL_MS: i64 = 3_600_000;
 const MAX_BUSY_RETRIES: u32 = 3;
 
 pub fn strip_model(raw: &str) -> String {
@@ -438,7 +439,7 @@ fn first_user_fingerprint(body: &Value, account: &str) -> Option<String> {
 /// Claude Code metadata.user_id 等）；没有会话标识时退化为每账号一个默认会话，
 /// 让普通 OpenAI SDK 客户端也能命中前缀缓存。状态保存在宿主 conversation scope，
 /// 只写一次 created_at，后续请求只读。
-fn conversation_for(params: &Value, fallback_key: Option<&str>) -> (String, i64) {
+fn conversation_for(params: &Value, fallback_key: Option<&str>) -> (String, i64, String) {
     let session = params["session"].as_str().unwrap_or("").trim();
     let account = params["account"].as_str().unwrap_or("");
     let key = if !session.is_empty() {
@@ -487,7 +488,38 @@ fn conversation_for(params: &Value, fallback_key: Option<&str>) -> (String, i64)
     if created_at <= 0 {
         created_at = now;
     }
-    (id, created_at)
+    (id, created_at, key)
+}
+
+/// 读取同一会话上一轮成功请求的 prompt tokens（用于估算缓存命中）。
+fn load_previous_prompt(key: &str) -> i64 {
+    sdk::state::conversation_get(key, "cache_estimate", 1)
+        .ok()
+        .filter(|snapshot| snapshot.compatible)
+        .and_then(|snapshot| snapshot.value["prompt_tokens"].as_i64())
+        .filter(|value| *value > 0)
+        .unwrap_or(0)
+}
+
+/// 记录本轮最终 prompt tokens，供下一轮估算缓存命中；失败不影响对话。
+fn store_previous_prompt(key: &str, prompt_tokens: i64) {
+    if prompt_tokens <= 0 {
+        return;
+    }
+    if let Ok(snapshot) = sdk::state::conversation_get(key, "cache_estimate", 1) {
+        if !snapshot.compatible {
+            return;
+        }
+        let value = json!({ "prompt_tokens": prompt_tokens, "updated_at": sdk::now() });
+        let _ = sdk::state::conversation_compare_exchange(
+            key,
+            "cache_estimate",
+            1,
+            snapshot.revision,
+            value,
+            CACHE_ESTIMATE_TTL_MS,
+        );
+    }
 }
 
 struct Output {
@@ -500,10 +532,13 @@ struct Output {
     pending_bytes: usize,
     out: String,
     chat_usage: ChatUsageHistory,
+    cache_estimate: bool,
+    previous_prompt: i64,
+    final_prompt: i64,
 }
 
 impl Output {
-    fn new() -> Self {
+    fn new(cache_estimate: bool, previous_prompt: i64) -> Self {
         Self {
             decoder: SseDecoder::default(),
             started: false,
@@ -514,7 +549,50 @@ impl Output {
             pending_bytes: 0,
             out: String::new(),
             chat_usage: ChatUsageHistory::default(),
+            cache_estimate,
+            previous_prompt,
+            final_prompt: 0,
         }
+    }
+
+    /// 上游未上报缓存字段时，按同一会话上一轮 prompt tokens 估算命中：
+    /// prompt_tokens 保持上游总量不变，cached_tokens 标记为估算的缓存命中部分。
+    fn apply_cache_estimate(&mut self, usage: &mut Value) {
+        let Some(object) = usage.as_object_mut() else {
+            return;
+        };
+        let prompt = object.get("prompt_tokens").and_then(positive).unwrap_or(0);
+        if prompt > 0 {
+            self.final_prompt = prompt;
+        }
+        if !self.cache_estimate || self.previous_prompt <= 0 || prompt <= self.previous_prompt {
+            return;
+        }
+        let reported_cached = object
+            .get("prompt_tokens_details")
+            .and_then(|details| details.get("cached_tokens"))
+            .and_then(positive)
+            .unwrap_or(0)
+            .max(object.get("cache_read_input_tokens").and_then(positive).unwrap_or(0));
+        let reported_creation = object
+            .get("cache_creation_input_tokens")
+            .and_then(positive)
+            .unwrap_or(0);
+        if reported_cached > 0 || reported_creation > 0 {
+            return;
+        }
+        let estimate = self.previous_prompt.min(prompt.saturating_sub(1));
+        if estimate <= 0 {
+            return;
+        }
+        let details = object
+            .entry("prompt_tokens_details")
+            .or_insert_with(|| json!({}));
+        if details.is_object() {
+            details["cached_tokens"] = json!(estimate);
+        }
+        object.insert("cache_read_input_tokens".into(), json!(estimate));
+        self.chat_usage.cached = self.chat_usage.cached.max(estimate);
     }
 
     fn push_event(&mut self, value: &Value) {
@@ -568,6 +646,7 @@ impl Output {
                 .map_err(|_| Error::http(502, "FreeCode 转换后的流式事件不是有效 JSON"))?;
             if let Some(usage) = value.get_mut("usage") {
                 restore_chat_usage(usage, &mut self.chat_usage);
+                self.apply_cache_estimate(usage);
             }
             if value.get("error").is_some_and(|error| !error.is_null()) {
                 return Err(stream_error(&value));
@@ -753,6 +832,12 @@ pub fn forward(mut params: Value) -> Result<()> {
         fallback_key.as_deref(),
     );
     let version = config::client_version();
+    let cache_estimate = config::cache_hit_estimate();
+    let previous_prompt = if cache_estimate {
+        load_previous_prompt(&conversation.2)
+    } else {
+        0
+    };
 
     // 同账号最多 4 个在途 run；超出在这里排队，避免上游 429 All runs are busy。
     let _lease = concurrency::acquire()?;
@@ -834,7 +919,7 @@ pub fn forward(mut params: Value) -> Result<()> {
     let mut upstream_decoder = SseDecoder::default();
     let mut upstream_complete = false;
     let mut usage_history = UsageHistory::default();
-    let mut output = Output::new();
+    let mut output = Output::new(cache_estimate, previous_prompt);
     let result = (|| -> Result<()> {
         while let Some(bytes) = response.read()? {
             let mut batch = String::new();
@@ -891,6 +976,9 @@ pub fn forward(mut params: Value) -> Result<()> {
             let _ = sdk::stream_event(&errors::event(&error));
         }
         return Err(error);
+    }
+    if output.final_prompt > 0 {
+        store_previous_prompt(&conversation.2, output.final_prompt);
     }
     Ok(())
 }
