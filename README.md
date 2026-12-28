@@ -44,6 +44,7 @@
   - **跨事件保留正数 usage**：freecode 上游会在 `message_start` 报真实 `cache_read_input_tokens`，随后在 `message_delta` 用 `0` 占位；宿主转换器按「字段存在即覆盖」吸收，会把命中 token 覆盖成 0。插件现在记住正数并在后续占位 0 时还原，这是首字正常但日志里始终看不到缓存命中的根因；
   - 客户端没有显式 `cache_control` 断点时，对长上下文自动给 system 与最后一条 user 消息补上 ephemeral 断点；已有断点但最后一条 user 没有断点时，只补 user 断点（总断点数不超过 4），不重复注入；
   - 双重保护：除了向宿主转换器提交前还原 Anthropic usage，还在宿主转换器输出的 OpenAI usage 帧上再做一次正数还原（防止尾部追加的零值 usage 帧把请求日志的命中 token 再覆盖回 0）；同时覆盖 `cachedTokens`、`cacheReadTokens`、`cache_hit_tokens`、`prompt_tokens_details.cached_tokens` 等更多别名与 OpenAI `prompt_tokens`（含缓存总量，缺失 `input_tokens` 时扣除缓存换算）。
+- **缓存命中估算（v0.2.0，默认开启）**：FreeCode 的 SSE 目前只返回 `input_tokens` / `output_tokens`，不返回 `cache_read_input_tokens`。插件新增「估算缓存命中」开关（`cacheHitEstimate`，默认开启）：同一会话的后续请求，若上游未上报任何缓存字段且本轮 prompt 大于上一轮，则把上一轮 prompt tokens 作为估算的 `cached_tokens` 写入 `prompt_tokens_details`（同时写 `cache_read_input_tokens`），`prompt_tokens` 总量保持上游原值不变。Agent2API 请求日志因此可以显示缓存命中，并按缓存价估算费用；上游一旦返回真实缓存字段，始终优先使用真实值，不参与估算。关闭开关后只使用上游真实字段。
 - **错误文案去重与上游收紧提示（v0.1.9）**：
   - `desktop_client_required` 文案不再拼接上游原文，且对 Agent2API 二次分类幂等（不会出现「（上游原文：FreeCode ...（上游原文：...）」套娃）；提示「同一错误出现在所有账号时，多半是上游临时收紧桌面端校验，稍后重试，并先核对模型目录与模型映射」；
   - 新增模型不可用（`unsupported_model_route` / `funded_model_unavailable` / `model_not_available_for_account`）中文提示：提示刷新模型列表、检查模型映射；若所有账号同时出现，通常是 FreeCode 已把该模型从 `funded-models` 下架（例如 Gemini Helium 限时推广结束）；
