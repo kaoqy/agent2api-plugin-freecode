@@ -396,8 +396,33 @@ fn short_message(message: &str) -> String {
     trimmed.chars().take(360).collect()
 }
 
+/// 只把「真正的上游原文」拼进文案；插件自己的中文提示或宿主回传的同一句提示
+/// 不再重复拼接（避免 Agent2API 二次分类时出现「上游原文：FreeCode ...（上游原文：...）」套娃）。
+fn upstream_detail(message: &str) -> String {
+    let trimmed = message.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("FreeCode ")
+        || trimmed.contains("（上游原文：")
+        || trimmed.contains("Open the latest Freecode Desktop")
+    {
+        return String::new();
+    }
+    short_message(trimmed)
+}
+
+fn is_model_unavailable_code(code: &str) -> bool {
+    matches!(
+        code,
+        "unsupported_model_route"
+            | "funded_model_unavailable"
+            | "model_not_available_for_account"
+            | "model_unavailable"
+            | "model_not_found"
+    )
+}
+
 fn region_message(message: &str) -> String {
-    let detail = short_message(message);
+    let detail = upstream_detail(message);
     let suffix = if detail.is_empty() { String::new() } else { format!("（上游原文：{detail}）") };
     format!(
         "FreeCode 该模型在当前出口 IP 所在地区不可用。Google 系模型（如 Gemini Helium / gemini-neon）在香港、部分受限地区 IP 下会被上游拒绝；请给该账号配置非香港出口代理（美区 / 日本 / 新加坡等：Agent2API 账号 → 代理设置，或将 Agent2API 系统代理切到非香港节点）后重试，或改用 free（DeepSeek 4.1 Flash）/ muse-ember{suffix}"
@@ -406,7 +431,7 @@ fn region_message(message: &str) -> String {
 
 fn friendly_class_message(status: u16, code: &str, message: &str, kind: &str) -> String {
     let lower = message.to_ascii_lowercase();
-    let detail = short_message(message);
+    let detail = upstream_detail(message);
     match kind {
         "token_expired" => {
             if is_device_verification(code) {
@@ -428,9 +453,18 @@ fn friendly_class_message(status: u16, code: &str, message: &str, kind: &str) ->
                 return "FreeCode 设备校验未通过（device_verification_required）：设备身份未登记或指纹无效。请在 Agent2API 中重新登录该账号，或检查该账号是否配置了可用的出口代理。".to_string();
             }
             if code == "desktop_client_required" || lower.contains("open the latest freecode desktop") {
+                // 幂等：Agent2API 会把插件返回的中文文案再交回 classify，直接复用首轮文案。
+                if message.contains("FreeCode 桌面端校验未通过（desktop_client_required）") {
+                    return short_message(message);
+                }
                 return format!(
-                    "FreeCode 推理端点要求最新桌面端引擎标识（desktop_client_required）：请把插件设置「桌面端引擎版本号」更新为当前桌面端 engineVersion（最新为 {}，可用 GET https://releases.freecode.sh/native/desktop/channels/rc.json 查看），插件会以 opencode/latest/<引擎版本>/cli 作为推理 User-Agent 重试；同时确认 x-freecode-surface=desktop 与 machine-identity 有效{}",
-                    crate::config::engine_version(),
+                    "FreeCode 桌面端校验未通过（desktop_client_required）：插件已用桌面端引擎 User-Agent（opencode/latest/{}/cli）与 x-freecode-surface=desktop 发起请求，但上游仍拒绝。若同一错误同时出现在所有账号上，通常是 FreeCode 上游临时收紧桌面端校验，请稍后重试，并先核对模型目录与模型映射中的模型仍在 funded-models 列表内；若持续出现，请更新插件设置「桌面端引擎版本号」为最新 engineVersion（GET https://releases.freecode.sh/native/desktop/channels/rc.json），或等待插件适配新版桌面端协议。",
+                    crate::config::engine_version()
+                );
+            }
+            if is_model_unavailable_code(code) {
+                return format!(
+                    "FreeCode 当前账号或模型目录中没有该模型（{code}）：请刷新模型列表并检查 Agent2API 的模型映射；若所有账号同时出现，通常是 FreeCode 已将该模型从 funded-models 下架或暂不可用（例如 Gemini Helium 限时推广结束），请稍后重试或改用列表中的可用模型{}",
                     if detail.is_empty() { String::new() } else { format!("（上游原文：{detail}）") }
                 );
             }
@@ -454,7 +488,7 @@ fn friendly_class_message(status: u16, code: &str, message: &str, kind: &str) ->
             }
             if is_version_refused(status, code) {
                 let _ = detail;
-                return format!("freecode 客户端版本过旧（client_update_required）。请在插件设置「客户端版本号」中填写最新桌面端版本（如 0.1.0-rc.2038）后重试");
+                return format!("freecode 客户端版本过旧（client_update_required）。请在插件设置「客户端版本号」中填写最新桌面端版本（如 0.1.0-rc.2045）后重试");
             }
             if code == "account_blocked" {
                 return format!("FreeCode 账号已被上游封禁或暂停使用（account_blocked）：{}", if detail.is_empty() { "请联系 FreeCode 支持确认账号状态".into() } else { detail });
