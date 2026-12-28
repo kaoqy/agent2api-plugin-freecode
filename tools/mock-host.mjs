@@ -756,6 +756,7 @@ console.log('\n[4] 模型目录')
   eq(refresh.result.models[0].supportsToolCall, true, 'supportsToolCall')
   const catalogCall = refresh.hostCalls.find((c) => c.method === 'http.open')
   eq(catalogCall?.params?.headers?.['x-freecode-desktop-funded-catalog'], '1', '带 funded-catalog 头')
+  check(String(catalogCall?.params?.url || '').includes('launches=1'), '模型目录请求带 launches=1（与桌面端一致）')
   // 宿主保存目录；缓存命中的刷新不应再发 HTTP
   catalog = { models: refresh.result.models, meta: refresh.result.meta }
   const cachedList = callPlugin('models.list', { account: 'acc_1' })
@@ -1166,6 +1167,17 @@ console.log('\n[12] classify 严格四档与地区/配额错误分类')
   const desktopClass = callPlugin('classify', { status: 403, body: { type: 'error', error: { type: 'api_error', message: 'Open the latest Freecode Desktop app and sign in to continue.' }, message: 'Open the latest Freecode Desktop app and sign in to continue.', code: 'desktop_client_required' } }).result
   eq(desktopClass.kind, 'fatal', 'desktop_client_required classify 为 fatal')
   check(desktopClass.message.includes('桌面端引擎版本号') && desktopClass.message.includes('opencode/latest/'), 'desktop_client_required 文案指引更新引擎版本')
+  check(desktopClass.message.includes('所有账号') && desktopClass.message.includes('模型目录') && desktopClass.message.includes('模型映射'), 'desktop_client_required 文案提示全账号同错时查模型目录与映射')
+  check(!desktopClass.message.includes('（上游原文：') && !desktopClass.message.includes('Open the latest'), 'desktop_client_required 不嵌套上游原文')
+  // Agent2API 二次分类：把插件自己的中文文案再交回 classify，不应套娃。
+  const desktopAgain = callPlugin('classify', { status: 403, body: { message: desktopClass.message, code: 'desktop_client_required', providerCode: 'desktop_client_required' } }).result
+  eq(desktopAgain.kind, 'fatal', '二次 classify 仍为 fatal')
+  check(desktopAgain.message.includes('桌面端校验未通过') && !desktopAgain.message.includes('（上游原文：'), '二次 classify 文案不重复嵌套', desktopAgain.message.slice(0, 80))
+
+  // 模型下架/不在目录：提示检查模型目录与映射（Gemini Helium 下架场景）。
+  const modelClass = callPlugin('classify', { status: 403, body: { code: 'unsupported_model_route', message: 'This model is not available on your account.' } }).result
+  eq(modelClass.kind, 'fatal', 'unsupported_model_route classify 为 fatal')
+  check(modelClass.message.includes('模型目录') && modelClass.message.includes('模型映射') && modelClass.message.includes('Gemini Helium'), '模型不可用文案提示检查模型目录/映射并说明推广下架')
 }
 
 console.log('\n[13] usage.query 配额查询（与 account/usage 页面同源）')
