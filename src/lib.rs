@@ -81,7 +81,7 @@ fn metadata() -> Value {
             class_scoped("quota", &[], &["model_promo_credit_exhausted", "model_openai_credit_exhausted", "provider_usage_limit_reached", "provider_third_party_quota"], "model"),
             class("content", &[], &["model_gateway_content_refused", "content_filter", "content_policy_violation", "content_blocked"]),
             class_scoped("unsupported", &[], &["model_gateway_region_unavailable"], "model"),
-            class_scoped("unsupported", &[], &["unsupported_model_route"], "model"),
+            class_scoped("unsupported", &[], &["unsupported_model_route", "funded_model_unavailable", "model_not_available_for_account", "model_unavailable"], "model"),
             class_scoped("unsupported", &[], &["ergo_voucher_required", "ergo_voucher_expired", "ergo_voucher_exhausted"], "model"),
             class_scoped("unsupported", &[], &["vpn_blocked", "account_blocked", "device_revoked"], "account"),
             class("transient", &[], &["model_gateway_unavailable", "model_gateway_timeout", "model_capacity_unavailable", "model_admission_unavailable", "model_request_unavailable", "model_reply_interrupted", "neon_step_retry_exhausted"]),
@@ -91,6 +91,7 @@ fn metadata() -> Value {
         vec![
             rule("region_unavailable", "模型地区限制（Google 模型香港 IP 等）", "Google 系模型在香港等地区 IP 不可用，切换其他账号尝试并降低当前账号该模型优先级。", "unsupported", &[], "model_gateway_region_unavailable", "switch_account", "deprioritize", 1800, true, 7200, "model"),
             rule("model_route_unsupported", "账号无该模型权限", "当前账号无该模型访问权限，切换其他账号尝试。", "unsupported", &[], "unsupported_model_route", "switch_account", "deprioritize", 1800, true, 7200, "model"),
+            rule("funded_model_unavailable", "模型已从目录下架或暂不可用", "该模型当前不在 funded-models 列表中（例如限时推广结束）；降低该模型优先级，改用目录内可用模型。", "unsupported", &[], "funded_model_unavailable", "switch_provider", "deprioritize", 1800, true, 7200, "model"),
             rule("ergo_voucher_required", "Ergo 需要模型凭证", "当前账号缺少有效 Ergo 凭证，切换其他账号尝试。", "unsupported", &[], "ergo_voucher_required", "switch_account", "deprioritize", 1800, true, 7200, "model"),
             rule("ergo_voucher_expired", "Ergo 模型凭证已过期", "当前账号 Ergo 凭证已过期，切换其他账号尝试。", "unsupported", &[], "ergo_voucher_expired", "switch_account", "deprioritize", 1800, true, 7200, "model"),
             rule("ergo_voucher_exhausted", "Ergo 模型凭证额度不足", "当前账号 Ergo 凭证无法覆盖本次请求，切换其他账号尝试。", "unsupported", &[], "ergo_voucher_exhausted", "switch_account", "deprioritize", 1800, true, 7200, "model"),
