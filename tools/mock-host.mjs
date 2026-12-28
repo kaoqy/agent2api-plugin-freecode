@@ -273,6 +273,20 @@ function anthropicSseResponse(model) {
   return response(200, { 'content-type': 'text/event-stream; charset=utf-8' }, Buffer.concat(pieces))
 }
 
+function anthropicUsageSseResponse(model, inputTokens, outputTokens = 5) {
+  const events = [
+    ['message_start', { type: 'message_start', message: { id: 'msg_usage', type: 'message', role: 'assistant', model, content: [], stop_reason: null, usage: { input_tokens: inputTokens, output_tokens: 0 } } }],
+    ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
+    ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } }],
+    ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+    ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: outputTokens } }],
+    ['message_stop', { type: 'message_stop' }],
+  ]
+  let text = ''
+  for (const [name, data] of events) text += `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`
+  return response(200, { 'content-type': 'text/event-stream; charset=utf-8' }, Buffer.from(text, 'utf8'))
+}
+
 function anthropicCacheAliasSseResponse(model) {
   const events = [
     ['message_start', { type: 'message_start', message: { id: 'msg_cache', type: 'message', role: 'assistant', model, content: [], stop_reason: null, usage: { input: 100, output: 0, cacheRead: 40000, cacheWrite: 500 } } }],
@@ -1091,6 +1105,54 @@ console.log('\n[11b] 转换后 OpenAI usage 帧的二次零值保护')
     .map((b) => JSON.parse(b)).filter((p) => p.usage).map((p) => p.usage)
   check(trailUsages.length >= 2 && trailUsages.every((u) => u.prompt_tokens_details?.cached_tokens === 1200 && u.cache_creation_input_tokens === 300 && u.prompt_tokens === 1510),
     '所有下发 usage 帧（含尾部额外零值帧）cached_tokens 均保持 1200', JSON.stringify(trailUsages))
+}
+
+console.log('\n[11c] 上游未上报缓存时按会话估算缓存命中')
+{
+  const parseUsage = (r) => {
+    if (!r.ok) return null
+    const text = Buffer.concat(r.stream.chunks.map((c) => unb64(c))).toString('utf8')
+    const payloads = text.split('\n\n').map((b) => b.replace(/^data: /, '')).filter((b) => b && b !== '[DONE]').map((b) => JSON.parse(b))
+    return payloads.find((p) => p.usage)?.usage
+  }
+  const callWith = (session, inputTokens) => {
+    upstream.inferencePlan.push(() => anthropicUsageSseResponse('free', inputTokens, 5))
+    const r = callPlugin('conversation', {
+      provider: 'freecode', account: 'acc_1', session,
+      body: { model: 'free', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    })
+    return { r, usage: parseUsage(r) }
+  }
+  const session = 'cache-estimate-session'
+  const first = callWith(session, 1000)
+  check(first.r.ok, '估算测试第一轮成功')
+  eq(first.usage?.prompt_tokens, 1000, '第一轮 prompt_tokens 保持上游总量')
+  eq(first.usage?.prompt_tokens_details?.cached_tokens ?? 0, 0, '第一轮无历史时不估算缓存命中')
+  const second = callWith(session, 1200)
+  eq(second.usage?.prompt_tokens, 1200, '第二轮 prompt_tokens 仍为上游总量')
+  eq(second.usage?.prompt_tokens_details?.cached_tokens, 1000, '第二轮按上一轮 prompt 估算 cached_tokens')
+  eq(second.usage?.cache_read_input_tokens, 1000, '估算同时写入 cache_read_input_tokens 供 Anthropic 客户端换算')
+  const third = callWith(session, 1500)
+  eq(third.usage?.prompt_tokens_details?.cached_tokens, 1200, '第三轮按上一轮 prompt 估算 cached_tokens')
+
+  // 上游真实缓存字段优先，不被估算覆盖。
+  const realSession = 'cache-estimate-real'
+  callWith(realSession, 1000)
+  upstream.inferencePlan.push(() => anthropicCacheAliasSseResponse('free'))
+  const real = callPlugin('conversation', {
+    provider: 'freecode', account: 'acc_1', session: realSession,
+    body: { model: 'free', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+  })
+  const realUsage = parseUsage(real)
+  eq(realUsage?.prompt_tokens_details?.cached_tokens, 40000, '上游真实缓存字段优先于估算')
+
+  // 关闭估算开关后不伪造缓存命中。
+  settings = { cacheHitEstimate: false }
+  const offSession = 'cache-estimate-off'
+  callWith(offSession, 1000)
+  const offSecond = callWith(offSession, 1200)
+  eq(offSecond.usage?.prompt_tokens_details?.cached_tokens ?? 0, 0, '关闭估算后不伪造缓存命中')
+  settings = {}
 }
 
 console.log('\n[12] classify 严格四档与地区/配额错误分类')
