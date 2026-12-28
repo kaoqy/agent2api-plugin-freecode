@@ -48,9 +48,10 @@ pub fn refresh(params: &Value) -> Result<Value> {
             return Ok(outcome(previous, false, None));
         }
     }
+    let catalog_url = format!("{}?launches=1", config::CATALOG_URL);
     let response = client::send_account(
         "GET",
-        config::CATALOG_URL,
+        &catalog_url,
         json!({ "x-freecode-desktop-funded-catalog": "1" }),
         None,
         Some("desktop"),
