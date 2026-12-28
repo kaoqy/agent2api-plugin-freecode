@@ -72,6 +72,21 @@ pub fn engine_user_agent() -> String {
     format!("opencode/latest/{}/cli", engine_version())
 }
 
+/// 上游未上报缓存字段时，是否按同一会话上一轮 prompt 估算缓存命中。
+/// 默认开启：FreeCode 当前 SSE 只返回 input_tokens/output_tokens，不返回
+/// cache_read_input_tokens；估算值写入 prompt_tokens_details.cached_tokens，
+/// 供 Agent2API 请求日志与计费参考。关闭后只使用上游真实字段。
+pub fn cache_hit_estimate() -> bool {
+    match sdk::settings::get("cacheHitEstimate") {
+        Ok(Value::Bool(value)) => value,
+        Ok(Value::String(text)) => !matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "off" | "no"
+        ),
+        _ => true,
+    }
+}
+
 pub fn timezone() -> String {
     let raw = sdk::settings::get("timezone")
         .ok()
@@ -116,6 +131,13 @@ pub fn schema() -> Value {
                 "max_length": 32,
                 "pattern": "^[0-9A-Za-z._-]*$",
                 "description": format!("用于推理请求的 User-Agent：opencode/latest/<引擎版本>/cli。留空使用内置 {DEFAULT_ENGINE_VERSION}；上游提示 desktop_client_required 时填写最新桌面端 engineVersion（见 releases.freecode.sh/native/desktop/channels/rc.json）。")
+            },
+            {
+                "key": "cacheHitEstimate",
+                "label": "估算缓存命中",
+                "type": "boolean",
+                "default": true,
+                "description": "FreeCode 目前不返回 cache_read_input_tokens；开启后，同一会话的后续请求会按上一轮 prompt tokens 估算缓存命中并上报给 Agent2API（用于请求日志展示与计费参考）。关闭后只使用上游真实字段。"
             },
             {
                 "key": "timezone",
