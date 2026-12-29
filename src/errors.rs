@@ -401,13 +401,41 @@ fn short_message(message: &str) -> String {
 fn upstream_detail(message: &str) -> String {
     let trimmed = message.trim();
     if trimmed.is_empty()
-        || trimmed.starts_with("FreeCode ")
         || trimmed.contains("（上游原文：")
         || trimmed.contains("Open the latest Freecode Desktop")
+        || is_own_message(trimmed)
     {
         return String::new();
     }
     short_message(trimmed)
+}
+
+/// 判断是否是插件自己生成的中文提示（避免二次分类时重复嵌套）；
+/// 上游真实英文文案（如 "FreeCode could not reach its servers."）不算。
+fn is_own_message(message: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "FreeCode 上游请求失败",
+        "FreeCode 上游服务暂时不可用",
+        "FreeCode 推理端点",
+        "FreeCode 桌面端校验",
+        "FreeCode 当前账号或模型目录",
+        "FreeCode 登录态",
+        "FreeCode 该模型",
+        "FreeCode 拒绝",
+        "FreeCode 请求触发",
+        "FreeCode 今日共享",
+        "FreeCode Gemini",
+        "FreeCode Astra",
+        "FreeCode Ergo",
+        "FreeCode 账号",
+        "FreeCode 该登录设备",
+        "FreeCode 设备校验",
+        "FreeCode 模型内容",
+        "FreeCode 模型配额",
+        "FreeCode 模型不可用",
+        "freecode 客户端版本",
+    ];
+    MARKERS.iter().any(|marker| message.starts_with(marker))
 }
 
 fn is_model_unavailable_code(code: &str) -> bool {
@@ -507,6 +535,16 @@ fn friendly_class_message(status: u16, code: &str, message: &str, kind: &str) ->
                     return format!("请求上下文长度超出模型上限（{code}）：请压缩会话或减小单次输入后重试{}", if detail.is_empty() { String::new() } else { format!("（{detail}）") });
                 }
                 return format!("FreeCode 拒绝了当前请求参数（HTTP {status}，{code}）{}", if detail.is_empty() { String::new() } else { format!("：{detail}") });
+            }
+            if is_transient_code(&code_lower) || status >= 500 {
+                if message.contains("FreeCode 上游服务暂时不可用") {
+                    return short_message(message);
+                }
+                return format!(
+                    "FreeCode 上游服务暂时不可用（HTTP {status}{}）：多半是 FreeCode 上游临时故障或过载，请稍后重试；若同一错误同时出现在所有账号上，先检查模型目录与模型映射是否指向 funded-models 中仍存在的模型（当前香港出口仅 free；非香港为 free / muse-ember；Gemini Helium 已下架）{}",
+                    if code.is_empty() { String::new() } else { format!("，{code}") },
+                    if detail.is_empty() { String::new() } else { format!("（上游原文：{detail}）") }
+                );
             }
             if detail.is_empty() {
                 format!("FreeCode 上游请求失败（HTTP {status}{}）", if code.is_empty() { String::new() } else { format!("，{code}") })
