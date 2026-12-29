@@ -84,7 +84,7 @@ fn metadata() -> Value {
             class_scoped("unsupported", &[], &["unsupported_model_route", "funded_model_unavailable", "model_not_available_for_account", "model_unavailable"], "model"),
             class_scoped("unsupported", &[], &["ergo_voucher_required", "ergo_voucher_expired", "ergo_voucher_exhausted"], "model"),
             class_scoped("unsupported", &[], &["vpn_blocked", "account_blocked", "device_revoked"], "account"),
-            class("transient", &[], &["model_gateway_unavailable", "model_gateway_timeout", "model_capacity_unavailable", "model_admission_unavailable", "model_request_unavailable", "model_reply_interrupted", "neon_step_retry_exhausted"]),
+            class("transient", &[], &["model_gateway_unavailable", "model_gateway_timeout", "model_capacity_unavailable", "model_admission_unavailable", "model_request_unavailable", "model_reply_interrupted", "neon_step_retry_exhausted", "api_error", "internal_error", "overloaded_error"]),
             class("bad_request", &[], &["request_too_large", "payload_too_large", "model_gateway_request_too_large", "model_gateway_context_rejected", "model_gateway_continuation_unsupported", "model_gateway_rejected_request", "model_gateway_attachment_rejected", "model_image_too_large", "prompt_too_long", "prompt_invalid_request"]),
             class("bad_request", &[400, 413, 422], &[]),
         ],
