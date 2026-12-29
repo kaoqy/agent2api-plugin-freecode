@@ -59,10 +59,7 @@ fn metadata() -> Value {
         "usage_query": { "concurrency": 2, "minIntervalMs": 3000 },
         "default_models": [
             { "id": "free", "name": "DeepSeek 4.1 Flash", "supportsToolCall": true },
-            { "id": "gemini-neon", "name": "Gemini Helium", "supportsToolCall": true },
-            { "id": "muse-ember", "name": "Muse Ember 1.1", "supportsToolCall": true },
-            { "id": "gpt-astra", "name": "GPT-6.3 Astra", "supportsToolCall": true },
-            { "id": "ergo", "name": "Ergo", "supportsToolCall": true }
+            { "id": "muse-ember", "name": "Muse Ember 1.1", "supportsToolCall": true }
         ],
         "settings_schema": config::schema(),
         "settings_group": { "label": "FreeCode" }
