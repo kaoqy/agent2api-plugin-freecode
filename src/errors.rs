@@ -430,6 +430,14 @@ fn region_message(message: &str) -> String {
 }
 
 fn friendly_class_message(status: u16, code: &str, message: &str, kind: &str) -> String {
+    // 宿主会把插件首轮给出的中文文案（detail.message）再送回 classify 一次。
+    // 首轮文案以 "FreeCode " 开头；此前 upstream_detail 会把它当作「插件自己的
+    // 提示」整体丢弃，导致首轮拼进去的上游原文/细节在第二轮被抹掉（只剩
+    // 「FreeCode 上游请求失败（HTTP 503，api_error）」）。这里直接复用首轮文案：
+    // 幂等，且保住 detail。
+    if message.trim_start().starts_with("FreeCode ") {
+        return short_message(message);
+    }
     let lower = message.to_ascii_lowercase();
     let detail = upstream_detail(message);
     match kind {
@@ -453,13 +461,20 @@ fn friendly_class_message(status: u16, code: &str, message: &str, kind: &str) ->
                 return "FreeCode 设备校验未通过（device_verification_required）：设备身份未登记或指纹无效。请在 Agent2API 中重新登录该账号，或检查该账号是否配置了可用的出口代理。".to_string();
             }
             if code == "desktop_client_required" || lower.contains("open the latest freecode desktop") {
-                // 幂等：Agent2API 会把插件返回的中文文案再交回 classify，直接复用首轮文案。
-                if message.contains("FreeCode 桌面端校验未通过（desktop_client_required）") {
-                    return short_message(message);
-                }
+                // 上游通常会说清楚要哪个版本 / 哪种客户端；这里必须保留原文，
+                // 否则只剩插件自己的猜测文案，无法判断该改什么。
+                // 原生 403 文案（含 "Open the latest Freecode Desktop"）只是上游的通用提示，
+                // 不算有效细节，别嵌套；其它可读原文才保留。
+                let upstream = if message.trim().contains("Open the latest Freecode Desktop") {
+                    String::new()
+                } else {
+                    upstream_detail(message)
+                };
+                let suffix = if upstream.is_empty() { String::new() } else { format!("（上游原文：{upstream}）") };
                 return format!(
-                    "FreeCode 桌面端校验未通过（desktop_client_required）：插件已用桌面端引擎 User-Agent（opencode/latest/{}/cli）与 x-freecode-surface=desktop 发起请求，但上游仍拒绝。若同一错误同时出现在所有账号上，通常是 FreeCode 上游临时收紧桌面端校验，请稍后重试，并先核对模型目录与模型映射中的模型仍在 funded-models 列表内；若持续出现，请更新插件设置「桌面端引擎版本号」为最新 engineVersion（GET https://releases.freecode.sh/native/desktop/channels/rc.json），或等待插件适配新版桌面端协议。",
-                    crate::config::engine_version()
+                    "FreeCode 桌面端校验未通过（desktop_client_required）：插件已用桌面端引擎 User-Agent（opencode/latest/{}/cli）、resumable 协议与 x-freecode-surface=desktop 发起请求，但上游仍拒绝。若同一错误同时出现在所有账号上，通常是 FreeCode 上游临时收紧桌面端校验，请稍后重试，并先核对模型目录与模型映射中的模型仍在 funded-models 列表内；若持续出现，请更新插件设置「桌面端引擎版本号」为最新 engineVersion（GET https://releases.freecode.sh/native/desktop/channels/rc.json），或等待插件适配新版桌面端协议。{}",
+                    crate::config::engine_version(),
+                    suffix
                 );
             }
             if is_model_unavailable_code(code) {

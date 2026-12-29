@@ -12,13 +12,13 @@
 //!   返回，交给宿主冷却/切换账号。
 
 use agent2api_wasm_sdk::{
-    self as sdk, json, protocol, sse::SseDecoder, Error, Result, Value,
+    self as sdk, http, json, protocol, sse::SseDecoder, Error, Result, Value,
 };
 
 use crate::client;
 use crate::concurrency;
 use crate::config;
-use crate::crypto::{sha256, sha256_hex, text, uuid_from_bytes};
+use crate::crypto::{hex, sha256, sha256_hex, text, uuid_v4};
 use crate::errors;
 
 const CONVERSATION_TTL_MS: i64 = 86_400_000;
@@ -450,7 +450,8 @@ fn conversation_for(params: &Value, fallback_key: Option<&str>) -> (String, i64,
         "account-default".to_string()
     };
     let digest = sha256(format!("freecode:conversation:v1\u{0}{account}\u{0}{key}").as_bytes());
-    let id = uuid_from_bytes(digest[..16].to_vec());
+    // 上游 rc.2043 起要求会话 id 为 `ses_freecode_chat_<32hex>`（普通 UUID 被拒）。
+    let id = format!("ses_freecode_chat_{}", hex(&digest[..16]));
     let now = sdk::now().max(1);
     let mut created_at = 0i64;
     if let Ok(snapshot) = sdk::state::conversation_get(&key, "conversation", 1) {
@@ -844,12 +845,46 @@ pub fn forward(mut params: Value) -> Result<()> {
 
     let engine_agent = config::engine_user_agent();
     let mut busy_retries = 0u32;
+    // rc.2043 桌面端推理协议：
+    //   x-freecode-account-turn  本次推理占用的账号并发槽（流式期间 45s renew，结束 release）
+    //   x-freecode-resumable + resume-* / inference-progress / ember-*  可续传与进度信封协商
+    let mut turn = uuid_v4()?;
+    let ember_turn = format!("msg_{}", uuid_v4()?);
     let mut response = loop {
-        let response = client::send_account(
+        // resumable 协议：请求体顶层 freecode_attempt + gzip + x-freecode-resume-* 三件套。
+        // 缺任何一项上游都回 503 `Invalid resumable attempt payload.`；每次重试换新 attempt id。
+        let attempt_id = uuid_v4()?;
+        let attempt_at = sdk::now().max(1);
+        let mut wire = body.clone();
+        wire["freecode_attempt"] = json!({
+            "id": attempt_id,
+            "protocol": 2,
+            "created_at_ms": attempt_at,
+        });
+        let plain = serde_json::to_vec(&wire)
+            .map_err(|_| Error::http(502, "FreeCode 请求体序列化失败"))?;
+        let packed = crate::gzip::gzip(&plain);
+        let extra = json!({
+            "content-type": "application/json",
+            "content-encoding": "gzip",
+            "accept": "application/json",
+            "accept-encoding": "identity",
+            "user-agent": engine_agent,
+            "x-freecode-desktop-funded-catalog": "1",
+            "x-freecode-ember-fallback-v1": "1",
+            "x-freecode-ember-turn-id": ember_turn,
+            "x-freecode-inference-progress": "1",
+            "x-freecode-resumable": "1",
+            "x-freecode-resume-id": attempt_id,
+            "x-freecode-resume-protocol": "2",
+            "x-freecode-resume-created-at": attempt_at.to_string(),
+            "x-freecode-account-turn": turn,
+        });
+        let response = client::send_account_raw(
             "POST",
             config::MESSAGES_URL,
-            json!({ "content-type": "application/json", "accept": "text/event-stream", "user-agent": engine_agent }),
-            Some(&body),
+            extra,
+            Some(&packed),
             Some("desktop"),
             Some((&conversation.0, conversation.1)),
             3_600_000,
@@ -862,10 +897,14 @@ pub fn forward(mut params: Value) -> Result<()> {
             let busy = is_runs_busy(&message, &code);
             if busy && busy_retries < MAX_BUSY_RETRIES {
                 busy_retries += 1;
+                // 这一轮 turn 已被上游记在途：释放后换新 turn 再试，避免并发槽泄漏。
+                notify_turn(&turn, "release");
+                turn = uuid_v4()?;
                 let wait = retry_after.unwrap_or(800).clamp(300, 3_000) as u64;
                 sdk::sleep(wait)?;
                 continue;
             }
+            notify_turn(&turn, "release");
             let mut error = if value.is_object() {
                 errors::upstream(429, &value, &version)
             } else {
@@ -885,18 +924,134 @@ pub fn forward(mut params: Value) -> Result<()> {
         }
         break response;
     };
-    let status = response.status;
+    let result = forward_response(
+        response,
+        &turn,
+        &model,
+        &wire_model,
+        &version,
+        &conversation.2,
+        cache_estimate,
+        previous_prompt,
+    );
+    notify_turn(&turn, "release");
+    result
+}
+
+/// 释放 / 续期桌面端账号并发槽（`x-freecode-account-turn` 登记的那一次推理）。
+/// 尽力而为：失败不影响推理结果。
+fn notify_turn(turn: &str, action: &str) {
+    let body = json!({ "turn": turn, "action": action });
+    let _ = client::send_account(
+        "POST",
+        config::TURN_URL,
+        json!({
+            "content-type": "application/json",
+            "accept": "application/json",
+            "accept-encoding": "identity",
+        }),
+        Some(&body),
+        Some("desktop"),
+        None,
+        8_000,
+    );
+}
+
+/// 把信封行 `{"status":N,"headers":[[k,v],…]}` 转成小写 key 的响应头对象。
+fn header_pairs(value: &Value) -> Value {
+    let mut headers = json!({});
+    if let Some(items) = value.as_array() {
+        for item in items {
+            let Some(pair) = item.as_array() else { continue };
+            let Some(key) = pair.first().and_then(Value::as_str) else { continue };
+            let Some(val) = pair.get(1).and_then(Value::as_str) else { continue };
+            headers[key.to_ascii_lowercase()] = json!(val);
+        }
+    }
+    headers
+}
+
+/// rc.2043 起推理响应是 `application/vnd.freecode.inference-progress` 信封行格式：
+/// 先若干 `{"queued":…}` 行，再一行 `{"status":N,"headers":[[k,v],…]}`，之后才是
+/// 真正的 SSE / 错误 JSON 正文。这里剥掉信封，返回内层 status / headers / 已读出的正文。
+fn unwrap_envelope(response: &mut http::Response) -> Result<Option<(u16, Value, Vec<u8>)>> {
     let content_type = response.headers["content-type"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !content_type.contains("inference-progress") {
+        return Ok(None);
+    }
+    let mut buffer: Vec<u8> = Vec::new();
+    loop {
+        while let Some(pos) = buffer.iter().position(|byte| *byte == b'\n') {
+            let mut line: Vec<u8> = buffer.drain(..=pos).collect();
+            line.pop();
+            let text = String::from_utf8_lossy(&line).trim().to_string();
+            if text.is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
+            if let Some(status) = value["status"].as_u64() {
+                let headers = header_pairs(&value["headers"]);
+                return Ok(Some((status as u16, headers, buffer)));
+            }
+            // {"queued":…} 行忽略，继续等 status 行。
+        }
+        match response.read()? {
+            Some(chunk) => buffer.extend_from_slice(&chunk),
+            None => {
+                return Err(Error::http(502, "FreeCode 推理进度信封在 status 行之前中断")
+                    .with_code("runtime_stream_interrupted"))
+            }
+        }
+    }
+}
+
+fn forward_response(
+    mut response: http::Response,
+    turn: &str,
+    model: &str,
+    wire_model: &str,
+    version: &str,
+    conversation_key: &str,
+    cache_estimate: bool,
+    previous_prompt: i64,
+) -> Result<()> {
+    let status = response.status;
+    let mut content_type = response.headers["content-type"]
         .as_str()
         .unwrap_or("")
         .to_ascii_lowercase();
     if !(200..300).contains(&status) {
         let retry_after = retry_after_ms(&response.headers);
+        let hint = ["x-request-id", "request-id", "cf-ray", "server"]
+            .iter()
+            .filter_map(|key| {
+                response.headers.get(*key).and_then(Value::as_str)
+                    .map(|value| format!("{key}={value}"))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
         let bytes = response.bytes(1024 * 1024).unwrap_or_default();
+        let raw_body = String::from_utf8_lossy(&bytes).trim().to_string();
         let value = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
-            json!({ "message": String::from_utf8_lossy(&bytes).chars().take(400).collect::<String>() })
+            json!({ "message": raw_body.chars().take(400).collect::<String>() })
         });
-        let mut error = errors::upstream(status, &value, &version);
+        let mut error = errors::upstream(status, &value, version);
+        // 上游只回了内部码（如 503 api_error）而没有任何可读说明时，把原始响应摘录
+        // 与关键响应头带进错误文案：否则请求日志里只剩「HTTP 503，api_error」，
+        // 无从判断是上游网关、模型端还是账号/参数的问题。
+        let facts = errors::facts_from_value(&value);
+        if facts.message.trim().is_empty() && !raw_body.is_empty() {
+            let mut excerpt: String = raw_body.chars().take(600).collect();
+            if !hint.is_empty() {
+                excerpt.push_str(&format!(" [{hint}]"));
+            }
+            // 不能以 "FreeCode " 开头、也不带「（上游原文：」，否则会被
+            // errors::upstream_detail 当成插件自己的提示而过滤掉。
+            error.message = excerpt;
+        }
         if let Some(after_ms) = retry_after {
             let header_reset = sdk::now().saturating_add(after_ms.max(1_000));
             if error.reset_at.is_none_or(|current| header_reset > current) {
@@ -905,23 +1060,83 @@ pub fn forward(mut params: Value) -> Result<()> {
         }
         return Err(error);
     }
+
+    // 剥信封：内层才是真正的 SSE / JSON 正文与真实 status。
+    let mut inner_status = status;
+    let mut pending: Vec<u8> = Vec::new();
+    if let Some((inner, headers, leftover)) = unwrap_envelope(&mut response)? {
+        inner_status = inner;
+        pending = leftover;
+        let inner_ct = headers["content-type"].as_str().unwrap_or("").to_ascii_lowercase();
+        if !inner_ct.is_empty() {
+            content_type = inner_ct;
+        }
+        if !(200..300).contains(&inner_status) {
+            let mut bytes = pending;
+            while bytes.len() < 1024 * 1024 {
+                match response.read()? {
+                    Some(chunk) => bytes.extend_from_slice(&chunk),
+                    None => break,
+                }
+            }
+            let raw_body = String::from_utf8_lossy(&bytes).trim().to_string();
+            let value = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
+                json!({ "message": raw_body.chars().take(400).collect::<String>() })
+            });
+            let mut error = errors::upstream(inner_status, &value, version);
+            let facts = errors::facts_from_value(&value);
+            if facts.message.trim().is_empty() && !raw_body.is_empty() {
+                error.message = raw_body.chars().take(600).collect();
+            }
+            return Err(error);
+        }
+        if content_type.contains("text/html") {
+            return Err(Error::http(502, "FreeCode 返回了网页而不是模型回答"));
+        }
+        if content_type.contains("application/json") {
+            let mut bytes = pending;
+            while bytes.len() < 4 * 1024 * 1024 {
+                match response.read()? {
+                    Some(chunk) => bytes.extend_from_slice(&chunk),
+                    None => break,
+                }
+            }
+            let value: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| Error::http(502, "FreeCode 上游返回了无法解析的 JSON"))?;
+            return emit_message_json(&value, model, version);
+        }
+    }
+
     if content_type.contains("text/html") {
         return Err(Error::http(502, "FreeCode 返回了网页而不是模型回答"));
     }
-    if content_type.contains("application/json") {
+    if content_type.contains("application/json") && pending.is_empty() {
         let bytes = response.bytes(4 * 1024 * 1024)?;
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| Error::http(502, "FreeCode 上游返回了无法解析的 JSON"))?;
-        return emit_message_json(&value, &model, &version);
+        return emit_message_json(&value, model, version);
     }
 
-    let mut converter = protocol::Converter::new("anthropic", &wire_model)?;
+    let mut converter = protocol::Converter::new("anthropic", wire_model)?;
     let mut upstream_decoder = SseDecoder::default();
     let mut upstream_complete = false;
     let mut usage_history = UsageHistory::default();
     let mut output = Output::new(cache_estimate, previous_prompt);
+    let mut last_renew = sdk::now();
     let result = (|| -> Result<()> {
-        while let Some(bytes) = response.read()? {
+        let mut first = Some(pending);
+        loop {
+            let chunk = match first.take() {
+                Some(pending) => {
+                    if pending.is_empty() {
+                        response.read()?
+                    } else {
+                        Some(pending)
+                    }
+                }
+                None => response.read()?,
+            };
+            let Some(bytes) = chunk else { break };
             let mut batch = String::new();
             for data in upstream_decoder.push(&bytes)? {
                 let trimmed = data.trim();
@@ -933,7 +1148,7 @@ pub fn forward(mut params: Value) -> Result<()> {
                 if event["type"] == "error"
                     || event.get("error").is_some_and(|error| !error.is_null())
                 {
-                    return Err(upstream_error_from_event(&event, &version));
+                    return Err(upstream_error_from_event(&event, version));
                 }
                 if event["type"] == "message_stop" {
                     upstream_complete = true;
@@ -947,10 +1162,16 @@ pub fn forward(mut params: Value) -> Result<()> {
             }
             if !batch.is_empty() {
                 let converted = converter.push(batch.as_bytes())?;
-                output.push(&converted, &model)?;
+                output.push(&converted, model)?;
             }
             if output.done {
                 break;
+            }
+            // 长流式：每 45s 续期一次 turn，避免上游把在途槽判为泄漏（与桌面端一致）。
+            let now = sdk::now();
+            if now.saturating_sub(last_renew) >= 45_000 {
+                last_renew = now;
+                notify_turn(turn, "renew");
             }
         }
         if !upstream_complete && !output.done {
@@ -961,7 +1182,7 @@ pub fn forward(mut params: Value) -> Result<()> {
         }
         if !output.done {
             let tail = converter.finish()?;
-            output.push(&tail, &model)?;
+            output.push(&tail, model)?;
         }
         if !output.done {
             return Err(
@@ -978,7 +1199,7 @@ pub fn forward(mut params: Value) -> Result<()> {
         return Err(error);
     }
     if output.final_prompt > 0 {
-        store_previous_prompt(&conversation.2, output.final_prompt);
+        store_previous_prompt(conversation_key, output.final_prompt);
     }
     Ok(())
 }

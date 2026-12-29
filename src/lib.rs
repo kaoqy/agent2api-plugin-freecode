@@ -14,6 +14,7 @@ mod config;
 mod crypto;
 mod dpop;
 mod errors;
+mod gzip;
 mod identity;
 mod login;
 mod models;

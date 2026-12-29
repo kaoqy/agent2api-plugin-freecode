@@ -19,6 +19,7 @@ pub const SESSION_URL: &str = "https://api.freecode.sh/api/auth/get-session";
 pub const CATALOG_URL: &str = "https://api.freecode.sh/api/workspace/funded-models";
 pub const MESSAGES_URL: &str = "https://api.freecode.sh/api/workspace/inference/v1/messages";
 pub const USAGE_URL: &str = "https://api.freecode.sh/api/workspace/usage";
+pub const TURN_URL: &str = "https://api.freecode.sh/api/workspace/account-slots/turn";
 
 pub const CLIENT_ID: &str = "freecode-cli";
 pub const OAUTH_SCOPE: &str = "openid profile email offline_access freecode:inference";

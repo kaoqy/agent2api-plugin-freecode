@@ -6,6 +6,7 @@
 
 import fs from 'node:fs'
 import crypto from 'node:crypto'
+import zlib from 'node:zlib'
 import process from 'node:process'
 
 const wasmPath = process.argv[2]
@@ -48,6 +49,7 @@ const upstream = {
   inferencePlan: [],
   usagePlan: [],
   usageRequests: [],
+  turnRequests: [],
   emitTrailingZeroUsage: false,
   messageCounter: 0,
   refreshCounter: 1,
@@ -69,6 +71,22 @@ function response(status, headers, body) {
 
 function jsonRes(status, value) {
   return response(status, { 'content-type': 'application/json' }, JSON.stringify(value))
+}
+
+// rc.2043 起推理响应为 inference-progress 信封行：若干 {"queued":...} 行 + 一行
+// {"status":N,"headers":[[k,v],...]}，之后才是真正的 SSE / JSON 正文。
+function envelope(status, innerResponse) {
+  const innerHeaders = Object.entries(innerResponse.headers || {})
+  const head = Buffer.from(
+    JSON.stringify({ queued: true }) + '\n' + JSON.stringify({ status, headers: innerHeaders }) + '\n',
+    'utf8',
+  )
+  return {
+    status: 200,
+    headers: { 'content-type': 'application/vnd.freecode.inference-progress' },
+    headers_raw: [['content-type', 'application/vnd.freecode.inference-progress']],
+    body: Buffer.concat([head, innerResponse.body]),
+  }
 }
 
 /* ───────── DPoP / 请求头校验 ───────── */
@@ -146,17 +164,58 @@ function route(method, url, headers, body) {
   if (url === 'https://auth.freecode.sh/api/auth/oauth2/token' && method === 'POST') {
     return routeToken(headers, body)
   }
+  if (url === 'https://api.freecode.sh/api/workspace/account-slots/turn' && method === 'POST') {
+    verifyClientHeaders(headers)
+    verifyDpop(method, url, headers)
+    if (headers['x-freecode-surface'] !== 'desktop') upstream.invalidRequests.push('turn missing surface=desktop')
+    let payload = {}
+    try { payload = JSON.parse(body.toString('utf8')) } catch { upstream.invalidRequests.push('turn body is not JSON') }
+    if (typeof payload.turn !== 'string' || !payload.turn) upstream.invalidRequests.push('turn missing turn id')
+    if (!['renew', 'release'].includes(payload.action)) upstream.invalidRequests.push('turn invalid action')
+    upstream.turnRequests.push({ headers, payload })
+    return jsonRes(200, { ok: true })
+  }
   if (url === 'https://api.freecode.sh/api/workspace/inference/v1/messages' && method === 'POST') {
     verifyClientHeaders(headers, { engineUa: true })
     verifyDpop(method, url, headers)
     if (headers['x-freecode-surface'] !== 'desktop') upstream.invalidRequests.push('inference missing surface=desktop')
-    if (!headers['x-freecode-conversation']) upstream.invalidRequests.push('inference missing conversation id')
+    const conversation = headers['x-freecode-conversation'] || ''
+    if (!/^ses_freecode_chat_[0-9a-f]{32}$/.test(conversation)) upstream.invalidRequests.push('inference bad conversation id: ' + (conversation || '(missing)'))
     if (!/^\d+$/.test(headers['x-freecode-conversation-created-at'] || '')) upstream.invalidRequests.push('inference missing created-at')
-    const parsed = JSON.parse(body.toString('utf8'))
-    upstream.inferenceRequests.push({ headers, body: parsed })
+    // rc.2043 桌面端 resumable 协议：gzip 请求体 + freecode_attempt + resume 头三件套。
+    let raw = body
+    if (String(headers['content-encoding'] || '').toLowerCase() === 'gzip') {
+      try { raw = zlib.gunzipSync(raw) } catch (error) { upstream.invalidRequests.push('inference gzip body invalid: ' + error.message) }
+    } else {
+      upstream.invalidRequests.push('inference body must be gzip encoded')
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(raw.toString('utf8'))
+    } catch (error) {
+      upstream.invalidRequests.push('inference body is not JSON: ' + error.message)
+      parsed = {}
+    }
+    const attempt = parsed.freecode_attempt
+    if (!attempt || typeof attempt !== 'object') {
+      upstream.invalidRequests.push('Invalid resumable attempt payload.')
+    } else {
+      if (typeof attempt.id !== 'string' || !attempt.id) upstream.invalidRequests.push('attempt.id missing')
+      if (attempt.protocol !== 2) upstream.invalidRequests.push('attempt.protocol must be 2')
+      if (!Number.isInteger(attempt.created_at_ms) || attempt.created_at_ms <= 0) upstream.invalidRequests.push('attempt.created_at_ms invalid')
+      if (headers['x-freecode-resume-id'] !== attempt.id) upstream.invalidRequests.push('resume-id != attempt.id')
+      if (headers['x-freecode-resume-protocol'] !== '2') upstream.invalidRequests.push('resume-protocol != 2')
+      if (!/^\d+$/.test(headers['x-freecode-resume-created-at'] || '')) upstream.invalidRequests.push('resume-created-at missing')
+    }
+    if (headers['x-freecode-resumable'] !== '1') upstream.invalidRequests.push('inference missing x-freecode-resumable')
+    if (headers['x-freecode-inference-progress'] !== '1') upstream.invalidRequests.push('inference missing x-freecode-inference-progress')
+    if (headers['x-freecode-desktop-funded-catalog'] !== '1') upstream.invalidRequests.push('inference missing x-freecode-desktop-funded-catalog')
+    if (!headers['x-freecode-account-turn']) upstream.invalidRequests.push('inference missing x-freecode-account-turn')
+    if (headers['accept-encoding'] !== 'identity') upstream.invalidRequests.push('inference accept-encoding must be identity')
+    upstream.inferenceRequests.push({ headers, body: parsed, encoding: headers['content-encoding'] || '' })
     const planned = plan(upstream.inferencePlan)
     if (planned) return typeof planned === 'function' ? planned(parsed, headers) : planned
-    return anthropicSseResponse(parsed.model || 'free')
+    return envelope(200, anthropicSseResponse(parsed.model || 'free'))
   }
   verifyHeaders(headers)
   if (url === 'https://api.freecode.sh/api/auth/get-session' && method === 'GET') {
@@ -806,6 +865,15 @@ console.log('\n[5] 对话流式转发（文本 + 工具调用 + SSE 切块）')
   eq(inf?.body?.model, 'free', '上游请求 model=free')
   eq(inf?.body?.stream, true, '上游请求 stream=true')
   eq(upstream.invalidRequests, [], '没有无效的请求头/DPoP')
+  // rc.2043 桌面端 resumable 协议：gzip 体 + freecode_attempt + resume 头 + turn 生命周期。
+  eq(inf?.encoding, 'gzip', '上游请求体 content-encoding=gzip')
+  eq(inf?.body?.freecode_attempt?.protocol, 2, '请求体顶层带 freecode_attempt(protocol=2)')
+  check(/^ses_freecode_chat_[0-9a-f]{32}$/.test(inf?.headers?.['x-freecode-conversation'] || ''), 'conversation id 为 ses_freecode_chat_<32hex>')
+  const turnId = inf?.headers?.['x-freecode-account-turn']
+  check(/^[0-9a-f-]{36}$/.test(turnId || ''), '推理带 x-freecode-account-turn')
+  eq(inf?.headers?.['x-freecode-resume-id'], inf?.body?.freecode_attempt?.id, 'resume-id 与 attempt.id 一致')
+  check(upstream.turnRequests.some((t) => t.payload?.turn === turnId && t.payload?.action === 'release'), '对话结束后 release turn')
+  check(!upstream.turnRequests.some((t) => t.payload?.action === 'renew'), '短对话不触发 renew')
   const convOpen = result.hostCalls.find((c) => c.method === 'protocol.open')
   eq(convOpen?.params?.protocol, 'anthropic', '响应转换器协议 anthropic')
   eq(convOpen?.params?.model, 'free', '响应转换器模型 free')
@@ -887,6 +955,16 @@ console.log('\n[7] 上游 JSON 非流式回退与错误语义')
   eq(jsonUsage?.prompt_tokens, 125, 'JSON 回退 usage 输入总量含缓存')
   eq(jsonUsage?.prompt_tokens_details?.cached_tokens, 100, 'JSON 回退 usage 返回缓存命中 token')
   eq(jsonUsage?.cache_creation_input_tokens, 20, 'JSON 回退 usage 返回缓存写入 token')
+
+  // rc.2043 信封内层非 2xx：按内层 status 与 body 报错，而不是当成 200 SSE。
+  upstream.inferencePlan.push(envelope(403, jsonRes(403, { error: { code: 'desktop_client_required', message: 'Open the latest Freecode Desktop app and sign in to continue.' } })))
+  const innerErr = callPlugin('conversation', {
+    provider: 'freecode',
+    account: 'acc_1',
+    body: { model: 'free', stream: true, messages: [{ role: 'user', content: 'inner error' }] },
+  })
+  check(!innerErr.ok && innerErr.error?.code === 'desktop_client_required', '信封内层 403 保留上游错误码', JSON.stringify(innerErr.error))
+  eq(innerErr.error?.status, 403, '信封内层 403 状态码透传')
 
   upstream.inferencePlan.push(jsonRes(409, { error: { code: 'client_update_required', message: 'old client' } }))
   const refused = callPlugin('conversation', {

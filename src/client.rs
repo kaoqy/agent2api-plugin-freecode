@@ -277,12 +277,52 @@ pub fn session_with_secret(secret: &Value, version: &str) -> Result<SessionUser>
     })
 }
 
+/// 请求体：JSON 值（宿主序列化）或已编码好的原始字节（如 gzip 正文）。
+enum Payload<'a> {
+    Json(Option<&'a Value>),
+    Raw(Option<&'a [u8]>),
+}
+
+impl<'a> Payload<'a> {
+    fn open(&self, method: &str, url: &str, headers: Value, timeout_ms: u64) -> Result<http::Response> {
+        match self {
+            Payload::Json(body) => http::open_timeout(method, url, headers, *body, timeout_ms),
+            Payload::Raw(body) => http::open_raw_timeout(method, url, headers, *body, timeout_ms),
+        }
+    }
+}
+
 /// 账号上下文请求：自带 401 刷新重试与 403 设备登记重试。
 pub fn send_account(
     method: &str,
     url: &str,
     extra: Value,
     body: Option<&Value>,
+    surface: Option<&str>,
+    conversation: Option<(&str, i64)>,
+    timeout_ms: u64,
+) -> Result<http::Response> {
+    send_account_payload(method, url, extra, Payload::Json(body), surface, conversation, timeout_ms)
+}
+
+/// 同 [`send_account`]，但请求体是调用方已编码好的原始字节（gzip 等）。
+pub fn send_account_raw(
+    method: &str,
+    url: &str,
+    extra: Value,
+    body: Option<&[u8]>,
+    surface: Option<&str>,
+    conversation: Option<(&str, i64)>,
+    timeout_ms: u64,
+) -> Result<http::Response> {
+    send_account_payload(method, url, extra, Payload::Raw(body), surface, conversation, timeout_ms)
+}
+
+fn send_account_payload(
+    method: &str,
+    url: &str,
+    extra: Value,
+    body: Payload<'_>,
     surface: Option<&str>,
     conversation: Option<(&str, i64)>,
     timeout_ms: u64,
@@ -294,7 +334,7 @@ pub fn send_account(
         attempt += 1;
         let headers = auth_headers(&secret, &version, method, url, surface, conversation)?;
         let headers = merge_headers(headers, &extra);
-        let response = http::open_timeout(method, url, headers, body, timeout_ms)?;
+        let response = body.open(method, url, headers, timeout_ms)?;
         if response.status == 401 && attempt == 1 {
             secret = ensure_account_access(true)?;
             continue;

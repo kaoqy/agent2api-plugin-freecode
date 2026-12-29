@@ -25,7 +25,7 @@
 | 设备身份 | 每个账号独立生成 `quality=strong` 的机器指纹、安装号与设备信息；多账号不共用设备桶 |
 | 故障自愈 | 401 → 刷新 token 重试一次；403 `device_verification_required` → `get-session` 登记设备后重试一次 |
 | 版本自愈 | 409 `client_update_required` 时提示在插件设置里更新「客户端版本号」，无需重装插件 |
-| 可选设置 | `clientVersion`（写入 `x-freecode-version`，默认 `0.1.0-rc.2041`）、`engineVersion`（桌面端引擎版本，拼成推理 User-Agent `opencode/latest/<engineVersion>/cli`，默认 `2.5.1`）、`timezone`（设备时区，默认 `Asia/Shanghai`） |
+| 可选设置 | `clientVersion`（写入 `x-freecode-version`，默认 `0.1.0-rc.2045`）、`engineVersion`（桌面端引擎版本，拼成推理 User-Agent `opencode/latest/<engineVersion>/cli`，默认 `2.5.1`）、`timezone`（设备时区，默认 `Asia/Shanghai`） |
 
 ## 性能与并发（v0.1.3）
 
@@ -44,6 +44,12 @@
   - **跨事件保留正数 usage**：freecode 上游会在 `message_start` 报真实 `cache_read_input_tokens`，随后在 `message_delta` 用 `0` 占位；宿主转换器按「字段存在即覆盖」吸收，会把命中 token 覆盖成 0。插件现在记住正数并在后续占位 0 时还原，这是首字正常但日志里始终看不到缓存命中的根因；
   - 客户端没有显式 `cache_control` 断点时，对长上下文自动给 system 与最后一条 user 消息补上 ephemeral 断点；已有断点但最后一条 user 没有断点时，只补 user 断点（总断点数不超过 4），不重复注入；
   - 双重保护：除了向宿主转换器提交前还原 Anthropic usage，还在宿主转换器输出的 OpenAI usage 帧上再做一次正数还原（防止尾部追加的零值 usage 帧把请求日志的命中 token 再覆盖回 0）；同时覆盖 `cachedTokens`、`cacheReadTokens`、`cache_hit_tokens`、`prompt_tokens_details.cached_tokens` 等更多别名与 OpenAI `prompt_tokens`（含缓存总量，缺失 `input_tokens` 时扣除缓存换算）。
+- **桌面端 resumable 推理协议（v0.2.1）**：适配 freecode rc.2043+ 的新门禁，修复 `HTTP 503 api_error` / `desktop_client_required`：
+  - 推理请求 `x-freecode-conversation` 改为 `ses_freecode_chat_<32hex>` 格式（仍按宿主 session / 首条用户消息派生，保留会话复用与前缀缓存）；
+  - 推理请求补齐桌面端头：`accept-encoding: identity`、`x-freecode-desktop-funded-catalog: 1`、`x-freecode-ember-fallback-v1: 1`、`x-freecode-ember-turn-id: msg_<uuid>`、`x-freecode-inference-progress: 1`、`x-freecode-resumable: 1`、`x-freecode-resume-id`、`x-freecode-resume-protocol: 2`、`x-freecode-resume-created-at`、`x-freecode-account-turn`（每次请求一个 turn，流式期间每 45s 调 `/api/workspace/account-slots/turn` `renew`，结束/出错 `release`；429 重试换新 turn）；
+  - 请求体顶层加 `freecode_attempt: { id, protocol: 2, created_at_ms }`，整包 gzip（`content-encoding: gzip`），`x-freecode-resume-id` 与 attempt id 一致；缺任一项上游回 503 `Invalid resumable attempt payload.`；
+  - 推理响应为 `application/vnd.freecode.inference-progress` 信封行（若干 `{"queued":…}` 行 + 一行 `{"status":N,"headers":[[k,v],…]}`，之后才是真正的 SSE / JSON 正文）：插件拆包后按内层 status 处理（非 2xx 仍按上游错误分类，内层 JSON 走非流式回退），旧的直接 SSE/JSON 响应仍然兼容；
+  - 错误文案修复：Agent2API 二次分类时不再丢掉首轮文案里的上游原文；非 2xx 响应无可读说明时把原始响应摘录与关键响应头带进错误信息，方便定位上游门禁变化。
 - **缓存命中估算（v0.2.0，默认开启）**：FreeCode 的 SSE 目前只返回 `input_tokens` / `output_tokens`，不返回 `cache_read_input_tokens`。插件新增「估算缓存命中」开关（`cacheHitEstimate`，默认开启）：同一会话的后续请求，若上游未上报任何缓存字段且本轮 prompt 大于上一轮，则把上一轮 prompt tokens 作为估算的 `cached_tokens` 写入 `prompt_tokens_details`（同时写 `cache_read_input_tokens`），`prompt_tokens` 总量保持上游原值不变。Agent2API 请求日志因此可以显示缓存命中，并按缓存价估算费用；上游一旦返回真实缓存字段，始终优先使用真实值，不参与估算。关闭开关后只使用上游真实字段。
 - **错误文案去重与上游收紧提示（v0.1.9）**：
   - `desktop_client_required` 文案不再拼接上游原文，且对 Agent2API 二次分类幂等（不会出现「（上游原文：FreeCode ...（上游原文：...）」套娃）；提示「同一错误出现在所有账号时，多半是上游临时收紧桌面端校验，稍后重试，并先核对模型目录与模型映射」；
