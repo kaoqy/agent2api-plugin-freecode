@@ -1240,6 +1240,15 @@ console.log('\n[12] classify 严格四档与地区/配额错误分类')
   const modelClass = callPlugin('classify', { status: 403, body: { code: 'unsupported_model_route', message: 'This model is not available on your account.' } }).result
   eq(modelClass.kind, 'fatal', 'unsupported_model_route classify 为 fatal')
   check(modelClass.message.includes('模型目录') && modelClass.message.includes('模型映射') && modelClass.message.includes('Gemini Helium'), '模型不可用文案提示检查模型目录/映射并说明推广下架')
+
+  // 上游 503 api_error：提示上游临时故障 + 全账号同错时先查模型目录与映射；二次分类不嵌套。
+  const transientClass = callPlugin('classify', { status: 503, body: { type: 'error', error: { type: 'api_error', message: 'FreeCode could not reach its servers.' } } }).result
+  eq(transientClass.kind, 'fatal', '503 api_error classify 为 fatal')
+  eq(transientClass.status, 503, '503 api_error 保留 503 状态')
+  check(transientClass.message.includes('上游服务暂时不可用') && transientClass.message.includes('模型目录') && transientClass.message.includes('模型映射') && transientClass.message.includes('稍后重试'), '503 文案提示上游临时故障与模型目录/映射')
+  check(transientClass.message.includes('FreeCode could not reach its servers.'), '503 文案保留上游英文原文')
+  const transientAgain = callPlugin('classify', { status: 503, body: { message: transientClass.message, code: 'api_error', providerCode: 'api_error' } }).result
+  check(transientAgain.message.includes('上游服务暂时不可用') && !transientAgain.message.includes('（上游原文：FreeCode 上游服务暂时不可用'), '503 文案二次分类不嵌套', transientAgain.message.slice(0, 80))
 }
 
 console.log('\n[13] usage.query 配额查询（与 account/usage 页面同源）')
