@@ -875,6 +875,7 @@ console.log('\n[5] 对话流式转发（文本 + 工具调用 + SSE 切块）')
   check((inf?.body?.tools || []).some((t) => t.name === 'read_file'), '保留客户端工具 read_file')
   eq(inf?.body?.tool_choice?.type, 'auto', '有工具时 tool_choice=auto')
   check(/^ses_freecode_chat_[0-9a-f]{32}$/.test(inf?.headers?.['x-freecode-conversation'] || ''), 'conversation id 为 ses_freecode_chat_<32hex>')
+  eq(inf?.headers?.['x-freecode-conversation'], 'ses_freecode_chat_d21e748821b540cb859f3d9a7ee705f0', '默认复用已登记会话 ID')
   const turnId = inf?.headers?.['x-freecode-account-turn']
   check(/^[0-9a-f-]{36}$/.test(turnId || ''), '推理带 x-freecode-account-turn')
   eq(inf?.headers?.['x-freecode-resumable'], '1', '带 x-freecode-resumable=1')
@@ -1054,7 +1055,7 @@ console.log('\n[10] 会话复用与每账号并发租约')
   const h3 = upstream.inferenceRequests[2]?.headers || {}
   check(h1['x-freecode-conversation'] && h1['x-freecode-conversation'] === h2['x-freecode-conversation'], '同 session 复用 conversation id')
   check(h1['x-freecode-conversation-created-at'] === h2['x-freecode-conversation-created-at'], '同 session created-at 稳定')
-  check(h3['x-freecode-conversation'] !== h1['x-freecode-conversation'], '不同 session 使用不同 conversation id')
+  eq(h3['x-freecode-conversation'], 'ses_freecode_chat_d21e748821b540cb859f3d9a7ee705f0', '默认复用已登记 conversation id')
   const leases = pluginStates.get('account:freecode-concurrency')?.value?.leases || []
   eq(leases.length, 3, '对话结束后释放租约并保留 3 个既有租约')
   eq(leases.map((x) => x.id).sort(), ['pre-1', 'pre-2', 'pre-3'], '既有租约未被破坏')
@@ -1075,7 +1076,7 @@ console.log('\n[10] 会话复用与每账号并发租约')
   const n3 = upstream.inferenceRequests[2]?.headers || {}
   check(n1['x-freecode-conversation'] && n1['x-freecode-conversation'] === n2['x-freecode-conversation'], '无 session 同一对话（首条用户消息相同）复用 conversation id')
   check(n1['x-freecode-conversation-created-at'] === n2['x-freecode-conversation-created-at'], '无 session 同一对话 created-at 稳定')
-  check(n3['x-freecode-conversation'] !== n1['x-freecode-conversation'], '无 session 不同首条用户消息使用不同 conversation id')
+  eq(n3['x-freecode-conversation'], 'ses_freecode_chat_d21e748821b540cb859f3d9a7ee705f0', '无 session 同样复用已登记 conversation id')
 }
 
 console.log('\n[11] 缓存命中 token 归一化与自动缓存断点')

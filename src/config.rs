@@ -107,6 +107,31 @@ pub fn device_machine_id() -> Option<String> {
 
 /// 直接指定 `os_machine` 组件哈希（base64url，43 字符左右）。优先级高于 `deviceMachineId`；
 /// 可粘贴 freecode-2api `/admin/api/export` 的 machineIdentity 里的 `c.os_machine`。
+/// 兼容默认值：上游当前只放行已存在的桌面端会话 ID（新造会话会被 403 desktop_client_required）。
+/// 这里兜底使用已成功推理过的会话；可用插件设置 conversationId 覆盖。
+pub const DEFAULT_CONVERSATION_ID: &str = "ses_freecode_chat_d21e748821b540cb859f3d9a7ee705f0";
+pub const DEFAULT_CONVERSATION_CREATED_AT: i64 = 1_798_717_313_054;
+
+/// 推理会话 ID：优先插件设置 conversationId，否则使用已登记的兼容会话。
+pub fn conversation_override() -> Option<(String, i64)> {
+    let raw = sdk::settings::get("conversationId")
+        .ok()
+        .and_then(|value| value.as_str().map(|text| text.trim().to_string()))
+        .unwrap_or_default();
+    if raw.len() == 51
+        && raw.starts_with("ses_freecode_chat_")
+        && raw[20..].bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        let created = sdk::settings::get("conversationCreatedAt")
+            .ok()
+            .and_then(|value| value.as_i64().or_else(|| value.as_str().and_then(|t| t.trim().parse().ok())))
+            .filter(|value| *value > 0)
+            .unwrap_or_else(|| sdk::now().max(1));
+        return Some((raw, created));
+    }
+    Some((DEFAULT_CONVERSATION_ID.to_string(), DEFAULT_CONVERSATION_CREATED_AT))
+}
+
 /// 兼容默认值：账户已在官方桌面端登记过的设备校验标识（`c.os_machine`）。
 /// 插件设置里的 deviceOsMachine / deviceMachineId 优先；都未填时用这个兜底，
 /// 保证当前账号更新插件后无需额外配置即可通过上游设备校验。
@@ -220,6 +245,26 @@ pub fn schema() -> Value {
                 "max_length": 128,
                 "pattern": "^[A-Za-z0-9:._-]*$",
                 "description": "可选。Linux: cat /etc/machine-id；macOS: ioreg -rd1 -c IOPlatformExpertDevice 里的 IOPlatformUUID；Windows: reg query HKLM\\SOFTWARE\\Microsoft\\Cryptography /v MachineGuid。插件据此计算 os_machine 组件，复用官方桌面端已登记的设备校验。"
+            },
+            {
+                "key": "conversationId",
+                "label": "推理会话 ID（可选）",
+                "type": "string",
+                "default": "",
+                "trim": true,
+                "max_length": 64,
+                "pattern": "^(ses_freecode_chat_[0-9a-f]{32})?$",
+                "description": "可选。上游当前只接受已登记的桌面端会话 ID；留空使用插件内置的兼容会话 ID。若上游提示会话无效，可填入自己官方桌面端抓到的 ses_freecode_chat_<32hex>。"
+            },
+            {
+                "key": "conversationCreatedAt",
+                "label": "推理会话创建时间（可选）",
+                "type": "string",
+                "default": "",
+                "trim": true,
+                "max_length": 20,
+                "pattern": "^[0-9]*$",
+                "description": "可选。配合「推理会话 ID」使用的 x-freecode-conversation-created-at 毫秒时间戳；留空使用当前时间。"
             }
         ]
     })

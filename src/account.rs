@@ -65,11 +65,10 @@ pub fn machine_identity(secret: &Value) -> Result<String> {
     // 这里在请求时动态覆盖，无需让已有账号重新登录。
     let os_machine = config::effective_os_machine();
     if let Some(bytes) = crate::crypto::b64url_decode(&encoded) {
-        if let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) {
+        if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
             if value["c"].is_object() {
-                value["c"]["os_machine"] = json!(os_machine);
-                if let Ok(patched) = serde_json::to_string(&value) {
-                    encoded = crate::crypto::b64url(patched.as_bytes());
+                if let Some(canonical) = identity::canonical_machine_identity(&value, Some(&os_machine)) {
+                    encoded = crate::crypto::b64url(canonical.as_bytes());
                 }
             }
         }

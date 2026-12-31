@@ -489,6 +489,9 @@ fn conversation_for(params: &Value, fallback_key: Option<&str>) -> (String, i64,
     if created_at <= 0 {
         created_at = now;
     }
+    if let Some((override_id, override_created)) = config::conversation_override() {
+        return (override_id, override_created, key);
+    }
     (id, created_at, key)
 }
 

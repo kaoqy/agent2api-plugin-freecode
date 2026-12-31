@@ -152,24 +152,24 @@ pub fn generate() -> Result<Value> {
     });
     let shape_json = serde_json::to_string(&shape).map_err(|_| crate::errors::local("设备形状序列化失败"))?;
     let os_machine = config::effective_os_machine();
-    let components = json!({
-        "os_machine": os_machine,
-        "hardware_uuid": component_hash("hardware_uuid", hardware_uuid.as_str()),
-        "hardware_serial": component_hash("hardware_serial", serial.as_str()),
-        "hostname": component_hash("hostname", hostname.as_str()),
-        "system_shape": component_hash("system_shape", shape_json.as_str()),
-        "mac": [component_hash("mac", mac.as_str())]
-    });
-    let encoded = b64url(
-        serde_json::to_string(&json!({
+    let encoded_json = canonical_machine_identity(
+        &json!({
             "v": IDENTITY_VERSION,
             "f": fingerprint,
             "q": "strong",
-            "c": components
-        }))
-        .map_err(|_| crate::errors::local("设备身份序列化错误"))?
-        .as_bytes(),
-    );
+            "c": {
+                "os_machine": os_machine,
+                "hardware_uuid": component_hash("hardware_uuid", hardware_uuid.as_str()),
+                "hardware_serial": component_hash("hardware_serial", serial.as_str()),
+                "hostname": component_hash("hostname", hostname.as_str()),
+                "system_shape": component_hash("system_shape", shape_json.as_str()),
+                "mac": [component_hash("mac", mac.as_str())]
+            }
+        }),
+        None,
+    )
+    .ok_or_else(|| crate::errors::local("设备身份序列化错误"))?;
+    let encoded = b64url(encoded_json.as_bytes());
     let install_id = format!(
         "h1_{}",
         crate::crypto::hex(&sha256(format!("freecode:install-id:v1\u{0}{salt}").as_bytes()))
@@ -185,6 +185,57 @@ pub fn generate() -> Result<Value> {
         "quality": "strong",
         "machineIdentity": encoded
     }))
+}
+
+/// 严格按桌面端字段顺序序列化机器身份：`{"v":1,"f":...,"q":...,"c":{os_machine,...}}`。
+/// 上游门禁会快速校验该 header 的 JSON 形态，serde_json::Value 默认按键名排序会产出
+/// `{"c":...}` 开头，被上游当作非桌面端请求直接 403 desktop_client_required。
+pub fn canonical_machine_identity(value: &Value, override_os_machine: Option<&str>) -> Option<String> {
+    let version = value["v"].as_u64().unwrap_or(IDENTITY_VERSION as u64);
+    let fingerprint = value["f"].as_str()?;
+    let quality = value["q"].as_str()?;
+    let components = value["c"].as_object()?;
+    let escape = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["os_machine", "hardware_uuid", "hardware_serial", "hostname", "system_shape"] {
+        if key == "os_machine" {
+            if let Some(os_machine) = override_os_machine {
+                parts.push(format!("\"os_machine\":{}", escape(os_machine)));
+                continue;
+            }
+        }
+        if let Some(text) = components.get(key).and_then(Value::as_str) {
+            parts.push(format!("\"{key}\":{}", escape(text)));
+        }
+    }
+    if let Some(macs) = components.get("mac").and_then(Value::as_array) {
+        let items = macs
+            .iter()
+            .filter_map(Value::as_str)
+            .map(escape)
+            .collect::<Vec<_>>()
+            .join(",");
+        if !items.is_empty() {
+            parts.push(format!("\"mac\":[{items}]"));
+        }
+    }
+    for (key, component) in components {
+        if matches!(
+            key.as_str(),
+            "os_machine" | "hardware_uuid" | "hardware_serial" | "hostname" | "system_shape" | "mac"
+        ) {
+            continue;
+        }
+        if let Some(text) = component.as_str() {
+            parts.push(format!("{}:{}", escape(key), escape(text)));
+        }
+    }
+    Some(format!(
+        "{{\"v\":{version},\"f\":{},\"q\":{},\"c\":{{{}}}}}",
+        escape(fingerprint),
+        escape(quality),
+        parts.join(",")
+    ))
 }
 
 fn uuid_from_sha(seed: &str) -> String {

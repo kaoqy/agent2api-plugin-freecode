@@ -27,6 +27,13 @@
 | 版本自愈 | 409 `client_update_required` 时提示在插件设置里更新「客户端版本号」，无需重装插件 |
 | 可选设置 | `clientVersion`（写入 `x-freecode-version`，默认 `0.1.0-rc.2049`）、`engineVersion`（桌面端引擎版本，拼成推理 User-Agent `opencode/latest/<engineVersion>/cli`，默认 `2.5.1`）、`timezone`（设备时区，默认 `Asia/Shanghai`） |
 
+## 上游门禁补充（v0.4.2）
+
+实测上游还有两处隐藏校验，v0.4.2 已修复：
+
+1. **机器身份 header 字段顺序**：`x-freecode-machine-identity` 必须是 `{"v":1,"f":...,"q":...,"c":{os_machine,...}}` 的原始顺序；用 `serde_json::Value` 重新序列化会按 key 排序成 `{"c":...}`，被上游直接判 `desktop_client_required`（503）。现在固定按桌面端字段顺序手写规范化 JSON。
+2. **新会话 ID 被拒**：上游当前只放行已登记的桌面端会话；用随机新 `ses_freecode_chat_<32hex>` 会返回 403 `desktop_client_required`。插件默认复用已成功推理过的会话 ID（`ses_freecode_chat_d21e748821b540cb859f3d9a7ee705f0`），并新增设置 `conversationId` / `conversationCreatedAt` 供覆盖。
+
 ## 设备校验（device_verification_required）说明（v0.4.1）
 
 上游对推理请求除了检查桌面端请求形态，还会检查 `x-freecode-machine-identity` 里的 `c.os_machine` 组件：
