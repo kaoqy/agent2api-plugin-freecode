@@ -19,13 +19,14 @@ pub const SESSION_URL: &str = "https://api.freecode.sh/api/auth/get-session";
 pub const CATALOG_URL: &str = "https://api.freecode.sh/api/workspace/funded-models";
 pub const MESSAGES_URL: &str = "https://api.freecode.sh/api/workspace/inference/v1/messages";
 pub const USAGE_URL: &str = "https://api.freecode.sh/api/workspace/usage";
+pub const TURN_URL: &str = "https://api.freecode.sh/api/workspace/account-slots/turn";
 
 pub const CLIENT_ID: &str = "freecode-cli";
 pub const OAUTH_SCOPE: &str = "openid profile email offline_access freecode:inference";
 pub const GRANT_DEVICE_CODE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 pub const GRANT_REFRESH: &str = "refresh_token";
 
-pub const DEFAULT_CLIENT_VERSION: &str = "0.1.0-rc.2045";
+pub const DEFAULT_CLIENT_VERSION: &str = "0.1.0-rc.2049";
 pub const DEFAULT_ENGINE_VERSION: &str = "2.5.1";
 pub const DEFAULT_TIMEZONE: &str = "Asia/Shanghai";
 
@@ -119,7 +120,7 @@ pub fn schema() -> Value {
                 "empty_is_default": true,
                 "max_length": 64,
                 "pattern": "^[0-9A-Za-z._-]*$",
-                "description": format!("留空使用内置版本 {DEFAULT_CLIENT_VERSION}；例如上游发新版后填写 0.1.0-rc.2045。")
+                "description": format!("留空使用内置版本 {DEFAULT_CLIENT_VERSION}；例如上游发新版后填写 0.1.0-rc.2049。")
             },
             {
                 "key": "engineVersion",

@@ -13,7 +13,7 @@ const KEY: &str = "freecode-concurrency";
 const MAX_SLOTS: usize = 4;
 const LEASE_MS: i64 = 180_000;
 const WAIT_BUDGET_MS: i64 = 120_000;
-const POLL_MS: u64 = 150;
+const POLL_MS: u64 = 80;
 const STATE_TTL_MS: i64 = 86_400_000;
 
 pub struct Lease {

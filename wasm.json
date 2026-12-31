@@ -28,5 +28,5 @@
     "https://freecode.sh"
   ],
   "memory_mib": 128,
-  "concurrency": 8
+  "concurrency": 16
 }

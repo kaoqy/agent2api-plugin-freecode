@@ -463,7 +463,7 @@ fn friendly_class_message(status: u16, code: &str, message: &str, kind: &str) ->
     match kind {
         "token_expired" => {
             if is_device_verification(code) {
-                "FreeCode 设备校验未通过（device_verification_required）：插件已尝试登记设备；请重新登录该账号确认设备与指纹有效。".to_string()
+                "FreeCode 设备校验未通过（device_verification_required）：上游要求已通过硬件设备证明（TPM / Apple Secure Enclave）的桌面端安装。请在同一账号下用官方 FreeCode Desktop 在支持设备证明的真实机器上登录一次并保持安装，再回到插件重试；虚拟机/无 TPM 环境无法通过该校验。".to_string()
             } else {
                 format!("FreeCode 登录态已失效（HTTP {status}），正在自动续期或切换账号，若持续出现请重新登录该账号{}", if detail.is_empty() { String::new() } else { format!("：{detail}") })
             }
@@ -478,7 +478,7 @@ fn friendly_class_message(status: u16, code: &str, message: &str, kind: &str) ->
         _ => {
             let code_lower = code.to_ascii_lowercase();
             if is_device_verification(code) {
-                return "FreeCode 设备校验未通过（device_verification_required）：设备身份未登记或指纹无效。请在 Agent2API 中重新登录该账号，或检查该账号是否配置了可用的出口代理。".to_string();
+                return "FreeCode 设备校验未通过（device_verification_required）：该账号的设备尚未通过官方桌面端硬件证明校验（TPM / Apple Secure Enclave），或指纹与安装不一致。请先用官方 FreeCode Desktop 在真实机器上登录该账号完成一次设备校验；虚拟机/无 TPM 环境无法通过。".to_string();
             }
             if code == "desktop_client_required" || lower.contains("open the latest freecode desktop") {
                 // 幂等：Agent2API 会把插件返回的中文文案再交回 classify，直接复用首轮文案。
@@ -486,7 +486,7 @@ fn friendly_class_message(status: u16, code: &str, message: &str, kind: &str) ->
                     return short_message(message);
                 }
                 return format!(
-                    "FreeCode 桌面端校验未通过（desktop_client_required）：插件已用桌面端引擎 User-Agent（opencode/latest/{}/cli）与 x-freecode-surface=desktop 发起请求，但上游仍拒绝。若同一错误同时出现在所有账号上，通常是 FreeCode 上游临时收紧桌面端校验，请稍后重试，并先核对模型目录与模型映射中的模型仍在 funded-models 列表内；若持续出现，请更新插件设置「桌面端引擎版本号」为最新 engineVersion（GET https://releases.freecode.sh/native/desktop/channels/rc.json），或等待插件适配新版桌面端协议。",
+                    "FreeCode 桌面端校验未通过（desktop_client_required）：插件已按桌面端请求形态发送（opencode/latest/{}/cli、x-freecode-surface=desktop、system 以 You are Freecode 开头、tools 含 gravity_index、x-freecode-resumable 等），但上游仍拒绝。若同一错误同时出现在所有账号上，通常是 FreeCode 上游再次收紧桌面端校验，请稍后重试，并先核对模型目录与模型映射中的模型仍在 funded-models 列表内；若持续出现，请更新插件设置「桌面端引擎版本号」为最新 engineVersion（GET https://releases.freecode.sh/native/desktop/channels/rc.json），或等待插件适配新版桌面端协议。",
                     crate::config::engine_version()
                 );
             }

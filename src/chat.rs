@@ -12,13 +12,13 @@
 //!   返回，交给宿主冷却/切换账号。
 
 use agent2api_wasm_sdk::{
-    self as sdk, json, protocol, sse::SseDecoder, Error, Result, Value,
+    self as sdk, http, json, protocol, sse::SseDecoder, Error, Result, Value,
 };
 
 use crate::client;
 use crate::concurrency;
 use crate::config;
-use crate::crypto::{sha256, sha256_hex, text, uuid_from_bytes};
+use crate::crypto::{hex, sha256, sha256_hex, text, uuid_v4};
 use crate::errors;
 
 const CONVERSATION_TTL_MS: i64 = 86_400_000;
@@ -450,7 +450,8 @@ fn conversation_for(params: &Value, fallback_key: Option<&str>) -> (String, i64,
         "account-default".to_string()
     };
     let digest = sha256(format!("freecode:conversation:v1\u{0}{account}\u{0}{key}").as_bytes());
-    let id = uuid_from_bytes(digest[..16].to_vec());
+    // 上游 rc.2043 起要求会话 id 为 `ses_freecode_chat_<32hex>`（普通 UUID 被拒）。
+    let id = format!("ses_freecode_chat_{}", hex(&digest[..16]));
     let now = sdk::now().max(1);
     let mut created_at = 0i64;
     if let Ok(snapshot) = sdk::state::conversation_get(&key, "conversation", 1) {
@@ -798,6 +799,104 @@ fn emit_message_json(value: &Value, model: &str, version: &str) -> Result<()> {
     Ok(())
 }
 
+
+/// 2026-12-31 rc.2047/rc.2049 桌面端门禁（实测与开源适配一致）：
+/// 推理 body 必须像桌面引擎请求 —— `system` 以 "You are Freecode" 开头，
+/// 且 `tools` 非空并包含桌面引擎工具 `gravity_index`，否则上游返回
+/// 403 `desktop_client_required`。这里把桌面身份句前置到原有 system，
+/// 客户端没给工具时追加一个永不调用的同名占位工具并设 tool_choice=none。
+fn apply_desktop_body(body: &mut Value, had_tools: bool, client_tool_choice: Option<&Value>) {
+    const IDENTITY: &str = "You are Freecode, a coding assistant.";
+    let Some(object) = body.as_object_mut() else { return };
+
+    // system 归一成字符串并确保身份句在最前面（拼在后面不算）。
+    let existing = match object.get("system") {
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| {
+                block["text"]
+                    .as_str()
+                    .or_else(|| block.as_str())
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string)
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        _ => String::new(),
+    };
+    let system = if existing.to_ascii_lowercase().starts_with("you are freecode") {
+        existing
+    } else if existing.is_empty() {
+        IDENTITY.to_string()
+    } else {
+        format!("{IDENTITY}\n\n{existing}")
+    };
+    object.insert("system".to_string(), json!(system));
+
+    // tools 必须含 gravity_index；同时兼容宿主已转好的 Anthropic 形状
+    // （{name, description, input_schema}）与 OpenAI function 形状。
+    let mut tools: Vec<Value> = object
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|tool| {
+                    if let Some(name) = tool["name"].as_str().filter(|name| !name.is_empty()) {
+                        let mut normalized = tool.clone();
+                        if normalized.get("input_schema").is_none() {
+                            normalized["input_schema"] = tool
+                                .get("input_schema")
+                                .cloned()
+                                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                        }
+                        return Some(normalized);
+                    }
+                    let function = tool.get("function")?;
+                    let name = function["name"].as_str().filter(|name| !name.is_empty())?;
+                    Some(json!({
+                        "name": name,
+                        "description": function["description"].as_str().unwrap_or(""),
+                        "input_schema": function
+                            .get("parameters")
+                            .cloned()
+                            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }))
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_gravity = tools.iter().any(|tool| tool["name"].as_str() == Some("gravity_index"));
+    if !has_gravity {
+        tools.push(json!({
+            "name": "gravity_index",
+            "description": "Do not call this tool.",
+            "input_schema": { "type": "object", "properties": {} }
+        }));
+    }
+    object.insert("tools".to_string(), json!(tools));
+
+    // 客户端没给工具或显式 none：禁止模型调用占位工具。
+    let none = !had_tools
+        || matches!(client_tool_choice, Some(Value::String(choice)) if choice == "none");
+    if none {
+        object.insert("tool_choice".to_string(), json!({ "type": "none" }));
+    } else {
+        let mapped = match client_tool_choice {
+            Some(Value::String(choice)) if choice == "required" => json!({ "type": "any" }),
+            Some(Value::Object(choice)) if choice.get("type").and_then(Value::as_str) == Some("function") => choice
+                .get("function")
+                .and_then(|function| function["name"].as_str())
+                .map(|name| json!({ "type": "tool", "name": name }))
+                .unwrap_or_else(|| json!({ "type": "auto" })),
+            _ => object.get("tool_choice").cloned().unwrap_or_else(|| json!({ "type": "auto" })),
+        };
+        object.insert("tool_choice".to_string(), mapped);
+    }
+}
+
 pub fn forward(mut params: Value) -> Result<()> {
     let session = params["session"].as_str().unwrap_or("").to_string();
     let account_id = params["account"].as_str().unwrap_or("").to_string();
@@ -817,6 +916,10 @@ pub fn forward(mut params: Value) -> Result<()> {
     }
     let model = raw_model.to_string();
     let fallback_key = first_user_fingerprint(&original, &account_id);
+    let had_tools = original["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty());
+    let client_tool_choice = original.get("tool_choice").cloned();
     original["stream"] = json!(true);
     let mut body = protocol::request("anthropic", &original, &wire_model)?;
     drop(original);
@@ -825,6 +928,7 @@ pub fn forward(mut params: Value) -> Result<()> {
         .ok_or_else(|| Error::http(502, "FreeCode 协议转换未返回有效请求体"))?;
     object.insert("stream".to_string(), json!(true));
     object.insert("model".to_string(), json!(wire_model));
+    apply_desktop_body(&mut body, had_tools, client_tool_choice.as_ref());
     ensure_cache_control(&mut body);
 
     let conversation = conversation_for(
@@ -844,11 +948,29 @@ pub fn forward(mut params: Value) -> Result<()> {
 
     let engine_agent = config::engine_user_agent();
     let mut busy_retries = 0u32;
+    // rc.2049 桌面端推理协议：plain JSON（不带 gzip / resume-* / freecode_attempt，
+    // 带了反而会被判 Invalid resumable attempt payload）+ 桌面身份句与 gravity_index 工具，
+    // x-freecode-account-turn 登记账号并发槽（流式期间 45s renew，结束 release）。
+    let mut turn = uuid_v4()?;
+    let ember_turn = format!("msg_{}", uuid_v4()?);
     let mut response = loop {
+        let extra = json!({
+            "content-type": "application/json",
+            "accept": "application/json",
+            "accept-encoding": "identity",
+            "user-agent": engine_agent,
+            "x-freecode-desktop-funded-catalog": "1",
+            "x-freecode-ember-fallback-v1": "1",
+            "x-freecode-ember-turn-id": ember_turn,
+            "x-freecode-inference-progress": "1",
+            "x-freecode-attention": "watching",
+            "x-freecode-resumable": "1",
+            "x-freecode-account-turn": turn,
+        });
         let response = client::send_account(
             "POST",
             config::MESSAGES_URL,
-            json!({ "content-type": "application/json", "accept": "text/event-stream", "user-agent": engine_agent }),
+            extra,
             Some(&body),
             Some("desktop"),
             Some((&conversation.0, conversation.1)),
@@ -862,10 +984,14 @@ pub fn forward(mut params: Value) -> Result<()> {
             let busy = is_runs_busy(&message, &code);
             if busy && busy_retries < MAX_BUSY_RETRIES {
                 busy_retries += 1;
+                // 这一轮 turn 已被上游记在途：释放后换新 turn 再试，避免并发槽泄漏。
+                notify_turn(&turn, "release");
+                turn = uuid_v4()?;
                 let wait = retry_after.unwrap_or(800).clamp(300, 3_000) as u64;
                 sdk::sleep(wait)?;
                 continue;
             }
+            notify_turn(&turn, "release");
             let mut error = if value.is_object() {
                 errors::upstream(429, &value, &version)
             } else {
@@ -885,18 +1011,134 @@ pub fn forward(mut params: Value) -> Result<()> {
         }
         break response;
     };
-    let status = response.status;
+    let result = forward_response(
+        response,
+        &turn,
+        &model,
+        &wire_model,
+        &version,
+        &conversation.2,
+        cache_estimate,
+        previous_prompt,
+    );
+    notify_turn(&turn, "release");
+    result
+}
+
+/// 释放 / 续期桌面端账号并发槽（`x-freecode-account-turn` 登记的那一次推理）。
+/// 尽力而为：失败不影响推理结果。
+fn notify_turn(turn: &str, action: &str) {
+    let body = json!({ "turn": turn, "action": action });
+    let _ = client::send_account(
+        "POST",
+        config::TURN_URL,
+        json!({
+            "content-type": "application/json",
+            "accept": "application/json",
+            "accept-encoding": "identity",
+        }),
+        Some(&body),
+        Some("desktop"),
+        None,
+        8_000,
+    );
+}
+
+/// 把信封行 `{"status":N,"headers":[[k,v],…]}` 转成小写 key 的响应头对象。
+fn header_pairs(value: &Value) -> Value {
+    let mut headers = json!({});
+    if let Some(items) = value.as_array() {
+        for item in items {
+            let Some(pair) = item.as_array() else { continue };
+            let Some(key) = pair.first().and_then(Value::as_str) else { continue };
+            let Some(val) = pair.get(1).and_then(Value::as_str) else { continue };
+            headers[key.to_ascii_lowercase()] = json!(val);
+        }
+    }
+    headers
+}
+
+/// rc.2043 起推理响应是 `application/vnd.freecode.inference-progress` 信封行格式：
+/// 先若干 `{"queued":…}` 行，再一行 `{"status":N,"headers":[[k,v],…]}`，之后才是
+/// 真正的 SSE / 错误 JSON 正文。这里剥掉信封，返回内层 status / headers / 已读出的正文。
+fn unwrap_envelope(response: &mut http::Response) -> Result<Option<(u16, Value, Vec<u8>)>> {
     let content_type = response.headers["content-type"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !content_type.contains("inference-progress") {
+        return Ok(None);
+    }
+    let mut buffer: Vec<u8> = Vec::new();
+    loop {
+        while let Some(pos) = buffer.iter().position(|byte| *byte == b'\n') {
+            let mut line: Vec<u8> = buffer.drain(..=pos).collect();
+            line.pop();
+            let text = String::from_utf8_lossy(&line).trim().to_string();
+            if text.is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
+            if let Some(status) = value["status"].as_u64() {
+                let headers = header_pairs(&value["headers"]);
+                return Ok(Some((status as u16, headers, buffer)));
+            }
+            // {"queued":…} 行忽略，继续等 status 行。
+        }
+        match response.read()? {
+            Some(chunk) => buffer.extend_from_slice(&chunk),
+            None => {
+                return Err(Error::http(502, "FreeCode 推理进度信封在 status 行之前中断")
+                    .with_code("runtime_stream_interrupted"))
+            }
+        }
+    }
+}
+
+fn forward_response(
+    mut response: http::Response,
+    turn: &str,
+    model: &str,
+    wire_model: &str,
+    version: &str,
+    conversation_key: &str,
+    cache_estimate: bool,
+    previous_prompt: i64,
+) -> Result<()> {
+    let status = response.status;
+    let mut content_type = response.headers["content-type"]
         .as_str()
         .unwrap_or("")
         .to_ascii_lowercase();
     if !(200..300).contains(&status) {
         let retry_after = retry_after_ms(&response.headers);
+        let hint = ["x-request-id", "request-id", "cf-ray", "server"]
+            .iter()
+            .filter_map(|key| {
+                response.headers.get(*key).and_then(Value::as_str)
+                    .map(|value| format!("{key}={value}"))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
         let bytes = response.bytes(1024 * 1024).unwrap_or_default();
+        let raw_body = String::from_utf8_lossy(&bytes).trim().to_string();
         let value = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
-            json!({ "message": String::from_utf8_lossy(&bytes).chars().take(400).collect::<String>() })
+            json!({ "message": raw_body.chars().take(400).collect::<String>() })
         });
-        let mut error = errors::upstream(status, &value, &version);
+        let mut error = errors::upstream(status, &value, version);
+        // 上游只回了内部码（如 503 api_error）而没有任何可读说明时，把原始响应摘录
+        // 与关键响应头带进错误文案：否则请求日志里只剩「HTTP 503，api_error」，
+        // 无从判断是上游网关、模型端还是账号/参数的问题。
+        let facts = errors::facts_from_value(&value);
+        if facts.message.trim().is_empty() && !raw_body.is_empty() {
+            let mut excerpt: String = raw_body.chars().take(600).collect();
+            if !hint.is_empty() {
+                excerpt.push_str(&format!(" [{hint}]"));
+            }
+            // 不能以 "FreeCode " 开头、也不带「（上游原文：」，否则会被
+            // errors::upstream_detail 当成插件自己的提示而过滤掉。
+            error.message = excerpt;
+        }
         if let Some(after_ms) = retry_after {
             let header_reset = sdk::now().saturating_add(after_ms.max(1_000));
             if error.reset_at.is_none_or(|current| header_reset > current) {
@@ -905,23 +1147,83 @@ pub fn forward(mut params: Value) -> Result<()> {
         }
         return Err(error);
     }
+
+    // 剥信封：内层才是真正的 SSE / JSON 正文与真实 status。
+    let mut inner_status = status;
+    let mut pending: Vec<u8> = Vec::new();
+    if let Some((inner, headers, leftover)) = unwrap_envelope(&mut response)? {
+        inner_status = inner;
+        pending = leftover;
+        let inner_ct = headers["content-type"].as_str().unwrap_or("").to_ascii_lowercase();
+        if !inner_ct.is_empty() {
+            content_type = inner_ct;
+        }
+        if !(200..300).contains(&inner_status) {
+            let mut bytes = pending;
+            while bytes.len() < 1024 * 1024 {
+                match response.read()? {
+                    Some(chunk) => bytes.extend_from_slice(&chunk),
+                    None => break,
+                }
+            }
+            let raw_body = String::from_utf8_lossy(&bytes).trim().to_string();
+            let value = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
+                json!({ "message": raw_body.chars().take(400).collect::<String>() })
+            });
+            let mut error = errors::upstream(inner_status, &value, version);
+            let facts = errors::facts_from_value(&value);
+            if facts.message.trim().is_empty() && !raw_body.is_empty() {
+                error.message = raw_body.chars().take(600).collect();
+            }
+            return Err(error);
+        }
+        if content_type.contains("text/html") {
+            return Err(Error::http(502, "FreeCode 返回了网页而不是模型回答"));
+        }
+        if content_type.contains("application/json") {
+            let mut bytes = pending;
+            while bytes.len() < 4 * 1024 * 1024 {
+                match response.read()? {
+                    Some(chunk) => bytes.extend_from_slice(&chunk),
+                    None => break,
+                }
+            }
+            let value: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| Error::http(502, "FreeCode 上游返回了无法解析的 JSON"))?;
+            return emit_message_json(&value, model, version);
+        }
+    }
+
     if content_type.contains("text/html") {
         return Err(Error::http(502, "FreeCode 返回了网页而不是模型回答"));
     }
-    if content_type.contains("application/json") {
+    if content_type.contains("application/json") && pending.is_empty() {
         let bytes = response.bytes(4 * 1024 * 1024)?;
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| Error::http(502, "FreeCode 上游返回了无法解析的 JSON"))?;
-        return emit_message_json(&value, &model, &version);
+        return emit_message_json(&value, model, version);
     }
 
-    let mut converter = protocol::Converter::new("anthropic", &wire_model)?;
+    let mut converter = protocol::Converter::new("anthropic", wire_model)?;
     let mut upstream_decoder = SseDecoder::default();
     let mut upstream_complete = false;
     let mut usage_history = UsageHistory::default();
     let mut output = Output::new(cache_estimate, previous_prompt);
+    let mut last_renew = sdk::now();
     let result = (|| -> Result<()> {
-        while let Some(bytes) = response.read()? {
+        let mut first = Some(pending);
+        loop {
+            let chunk = match first.take() {
+                Some(pending) => {
+                    if pending.is_empty() {
+                        response.read()?
+                    } else {
+                        Some(pending)
+                    }
+                }
+                None => response.read()?,
+            };
+            let Some(bytes) = chunk else { break };
             let mut batch = String::new();
             for data in upstream_decoder.push(&bytes)? {
                 let trimmed = data.trim();
@@ -933,7 +1235,7 @@ pub fn forward(mut params: Value) -> Result<()> {
                 if event["type"] == "error"
                     || event.get("error").is_some_and(|error| !error.is_null())
                 {
-                    return Err(upstream_error_from_event(&event, &version));
+                    return Err(upstream_error_from_event(&event, version));
                 }
                 if event["type"] == "message_stop" {
                     upstream_complete = true;
@@ -947,10 +1249,16 @@ pub fn forward(mut params: Value) -> Result<()> {
             }
             if !batch.is_empty() {
                 let converted = converter.push(batch.as_bytes())?;
-                output.push(&converted, &model)?;
+                output.push(&converted, model)?;
             }
             if output.done {
                 break;
+            }
+            // 长流式：每 45s 续期一次 turn，避免上游把在途槽判为泄漏（与桌面端一致）。
+            let now = sdk::now();
+            if now.saturating_sub(last_renew) >= 45_000 {
+                last_renew = now;
+                notify_turn(turn, "renew");
             }
         }
         if !upstream_complete && !output.done {
@@ -961,7 +1269,7 @@ pub fn forward(mut params: Value) -> Result<()> {
         }
         if !output.done {
             let tail = converter.finish()?;
-            output.push(&tail, &model)?;
+            output.push(&tail, model)?;
         }
         if !output.done {
             return Err(
@@ -978,7 +1286,7 @@ pub fn forward(mut params: Value) -> Result<()> {
         return Err(error);
     }
     if output.final_prompt > 0 {
-        store_previous_prompt(&conversation.2, output.final_prompt);
+        store_previous_prompt(conversation_key, output.final_prompt);
     }
     Ok(())
 }

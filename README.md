@@ -23,11 +23,19 @@
 | 缓存命中 | 自动补 `cache_control` 断点、归一化上游 usage、跨事件保留正数命中 token，并在请求日志与计费中显示 `cached_tokens` / `cache_creation_input_tokens` |
 | 对话 / 工具调用 | OpenAI Chat 请求经宿主转为 Anthropic Messages；原生工具调用、思考、流式/非流式（JSON 回退）均支持 |
 | 设备身份 | 每个账号独立生成 `quality=strong` 的机器指纹、安装号与设备信息；多账号不共用设备桶 |
-| 故障自愈 | 401 → 刷新 token 重试一次；403 `device_verification_required` → `get-session` 登记设备后重试一次 |
+| 故障自愈 | 401 → 刷新 token 重试一次；403 `device_verification_required` → `get-session` 登记后重试一次，仍失败则提示需官方桌面端完成硬件设备证明 |
 | 版本自愈 | 409 `client_update_required` 时提示在插件设置里更新「客户端版本号」，无需重装插件 |
-| 可选设置 | `clientVersion`（写入 `x-freecode-version`，默认 `0.1.0-rc.2041`）、`engineVersion`（桌面端引擎版本，拼成推理 User-Agent `opencode/latest/<engineVersion>/cli`，默认 `2.5.1`）、`timezone`（设备时区，默认 `Asia/Shanghai`） |
+| 可选设置 | `clientVersion`（写入 `x-freecode-version`，默认 `0.1.0-rc.2049`）、`engineVersion`（桌面端引擎版本，拼成推理 User-Agent `opencode/latest/<engineVersion>/cli`，默认 `2.5.1`）、`timezone`（设备时区，默认 `Asia/Shanghai`） |
 
 ## 性能与并发（v0.1.3）
+
+- **桌面端 rc.2047/rc.2049 新门修复与 503/desktop_client_required（v0.4.0）**：
+  - 推理 body 必须像桌面引擎请求：`system` 以 `You are Freecode` 开头，且 `tools` 含桌面引擎工具 `gravity_index`（客户端没给工具时自动追加一个永不调用的同名占位工具并设 `tool_choice: none`；有工具时保留原工具并映射 `tool_choice`）；
+  - 推理头补齐 `x-freecode-resumable: 1`、`x-freecode-attention: watching`、`x-freecode-inference-progress: 1`、`x-freecode-desktop-funded-catalog: 1`、`x-freecode-ember-fallback-v1: 1`、`x-freecode-ember-turn-id`、`x-freecode-account-turn`、`x-freecode-conversation: ses_freecode_chat_<32hex>`、`accept-encoding: identity` 与桌面引擎 UA `opencode/latest/<engineVersion>/cli`；
+  - **不再压缩请求体**：real 桌面端 rc.2045+ 只在特定协商下才走 gzip + `freecode_attempt`，插件此前自造的 `freecode_attempt`/gzip/`x-freecode-resume-*` 会被上游判 `Invalid resumable attempt payload.`（503）；现在改为纯 JSON + `x-freecode-resumable: 1`，与开源实测通过的请求形态一致；
+  - 响应继续拆 `application/vnd.freecode.inference-progress` 信封（`queued` 行 + `status/headers` 行 + 正文），内层非 2xx 按真实状态与业务码分类；流式每 45s `renew`、结束 `release` account turn；429 忙时释放并换新 turn 重试；
+  - **设备证明门禁提示**：上游对部分账号/设备会返回 403 `device_verification_required`（"couldn't verify this device"），要求官方桌面端通过 TPM / Apple Secure Enclave 完成硬件证明；纯软件无法伪造。此时请用官方 FreeCode Desktop 在真实机器上登录同一账号完成一次设备校验，或使用独立 2API（`freecode-2api`）在已校验的同一台机器上运行，并通过其 `/admin/api/export` 导出包含真实 `machineIdentity` / `installId` 的凭据 JSON，在插件「导入凭据」中粘贴即可复用真实设备身份；
+  - `clientVersion` 默认 `0.1.0-rc.2049`、`engineVersion` 默认 `2.5.1`。
 
 - **账号配额查询（v0.1.7）**：支持 `usage.query`（开启 `capabilities.usage` 与 `account_features.usage`），直接读取与官网 `https://freecode.sh/account/usage` 页面相同的接口（`GET /api/workspace/usage` + `GET /api/workspace/funded-models?launches=1`，Bearer + DPoP）：
   - 每日共享额度（DeepSeek 4.1 Flash 12-14 与 Muse Ember 1.1）剩余百分比与重置时间；若 Ember 处于 `freeForNewChatsUntil` 限时无限新会话推广期，标题自动只含 DeepSeek 并单列 Ember「不限」窗口；地区受限时（`availabilityNotice: ember_region_unavailable`，上游只返回基础模型）不伪造 Ember/Gemini，并在 `warnings` 提示配置非香港代理；
@@ -51,7 +59,7 @@
   - `desktop_client_required` 文案不再拼接上游原文，且对 Agent2API 二次分类幂等（不会出现「（上游原文：FreeCode ...（上游原文：...）」套娃）；提示「同一错误出现在所有账号时，多半是上游临时收紧桌面端校验，稍后重试，并先核对模型目录与模型映射」；
   - 新增模型不可用（`unsupported_model_route` / `funded_model_unavailable` / `model_not_available_for_account`）中文提示：提示刷新模型列表、检查模型映射；若所有账号同时出现，通常是 FreeCode 已把该模型从 `funded-models` 下架（例如 Gemini Helium 限时推广结束）；
   - 模型目录请求改为 `GET /api/workspace/funded-models?launches=1`，与桌面端一致，确保推广模型/额度变化能同步；
-  - `clientVersion` 默认更新为 `0.1.0-rc.2045`（2026-12-28 最新桌面端）；`engineVersion` 仍为 `2.5.1`（rc.2045 引擎版本未变）。
+  - `clientVersion` 默认 `0.1.0-rc.2049`；`engineVersion` 仍为 `2.5.1`。
 - **Gemini Helium 下架说明（2026-12-28）**：FreeCode 已从 `funded-models` 移除 `gemini-neon` 及 `promotion` 字段（香港出口仅返回 `free`；美国出口返回 `free` + `muse-ember`，默认 `muse-ember`）。Agent2API 的模型列表由 `models.refresh` 跟随上游，刷新后 `gemini-neon` 自然消失；不是插件丢模型，也非账号/代理问题。上游若重新上架，刷新模型列表即可恢复。
 - **桌面端引擎 User-Agent（v0.1.8）**：freecode 推理端点新增 `desktop_client_required` 校验，要求 `User-Agent` 精确匹配当前桌面端引擎 `opencode/latest/<engineVersion>/cli`（实测 2026-12-27 为 `opencode/latest/2.5.1/cli`；`opencode/2.5.1`、`/foo`、旧引擎版本都会 403）。插件现在对推理请求发送该 User-Agent，并新增设置 `engineVersion`（默认 `2.5.1`）；上游更新桌面端后改这一项即可。`x-freecode-version` 仍由 `clientVersion` 控制（2037/2041 均可通过）。
 - **缓存命中说明（v0.1.8 实测）**：用真实账号验证，`free`（DeepSeek 4.1 Flash）与 `gemini-neon` 的 `message_start`/`message_delta` 只返回 `input_tokens` 与 `output_tokens`，即使带显式 `cache_control`、tools、`anthropic-beta` 与复用 `x-freecode-conversation`，上游也**不返回** `cache_read_input_tokens`/`cache_creation_input_tokens`。因此请求日志的缓存列显示 `—` 是上游未上报，而不是插件丢字段；插件仍保留完整的缓存字段归一化/跨事件保留逻辑，上游一旦上报即可显示并正确计费。
@@ -122,8 +130,10 @@ kaoqy/agent2api-plugin-freecode
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
-| `clientVersion` | `0.1.0-rc.2037` | 作为 `x-freecode-version` / `User-Agent` 发送。上游提示 `client_update_required` 时填入新版版本号即可 |
-| `timezone` | `Asia/Shanghai` | 作为 `x-freecode-timezone` 发送 |
+| `clientVersion` | `0.1.0-rc.2049` | 作为 `x-freecode-version` / `User-Agent` 发送。上游提示 `client_update_required` 时填入新版版本号即可 |
+| `engineVersion` | `2.5.1` | 拼成推理 User-Agent `opencode/latest/<engineVersion>/cli`；上游更新引擎后填写新版本 |
+| `cacheHitEstimate` | `true` | 上游不返回缓存字段时按上一轮 prompt 估算 `cached_tokens`，关闭后只用真实字段 |
+| `timezone` | `Asia/Shanghai` | 作为 `x-freecode-timezone` 与 client-signals 时区发送 |
 
 ## 验证状态
 
