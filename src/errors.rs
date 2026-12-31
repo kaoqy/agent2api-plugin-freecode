@@ -463,7 +463,7 @@ fn friendly_class_message(status: u16, code: &str, message: &str, kind: &str) ->
     match kind {
         "token_expired" => {
             if is_device_verification(code) {
-                "FreeCode 设备校验未通过（device_verification_required）：上游要求已通过硬件设备证明（TPM / Apple Secure Enclave）的桌面端安装。请在同一账号下用官方 FreeCode Desktop 在支持设备证明的真实机器上登录一次并保持安装，再回到插件重试；虚拟机/无 TPM 环境无法通过该校验。".to_string()
+                "FreeCode 设备校验未通过（device_verification_required）：上游只放行已在官方桌面端登记过的设备标识。请在插件设置填入「设备校验标识（deviceOsMachine）」或「本机设备标识（deviceMachineId）」：前者可直接复制 freecode-2api /admin/api/export 返回的 machineIdentity 中 c.os_machine，后者填运行官方桌面端那台机器的 Machine ID（Linux /etc/machine-id、macOS IOPlatformUUID、Windows MachineGuid），插件会自动计算 os_machine 哈希。".to_string()
             } else {
                 format!("FreeCode 登录态已失效（HTTP {status}），正在自动续期或切换账号，若持续出现请重新登录该账号{}", if detail.is_empty() { String::new() } else { format!("：{detail}") })
             }
@@ -478,7 +478,7 @@ fn friendly_class_message(status: u16, code: &str, message: &str, kind: &str) ->
         _ => {
             let code_lower = code.to_ascii_lowercase();
             if is_device_verification(code) {
-                return "FreeCode 设备校验未通过（device_verification_required）：该账号的设备尚未通过官方桌面端硬件证明校验（TPM / Apple Secure Enclave），或指纹与安装不一致。请先用官方 FreeCode Desktop 在真实机器上登录该账号完成一次设备校验；虚拟机/无 TPM 环境无法通过。".to_string();
+                return "FreeCode 设备校验未通过（device_verification_required）：该账号的设备尚未通过官方桌面端设备校验。请在插件设置填写「设备校验标识（deviceOsMachine）」或「本机设备标识（deviceMachineId）」以复用已登记设备，具体取值见设置说明。".to_string();
             }
             if code == "desktop_client_required" || lower.contains("open the latest freecode desktop") {
                 // 幂等：Agent2API 会把插件返回的中文文案再交回 classify，直接复用首轮文案。

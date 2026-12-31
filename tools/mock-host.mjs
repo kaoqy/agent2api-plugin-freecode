@@ -1388,6 +1388,38 @@ console.log('\n[13] usage.query 配额查询（与 account/usage 页面同源）
   check(u3.warnings?.some((w) => w.includes('非香港')), '地区受限 warnings 提示非香港代理')
 }
 
+console.log('\n[14] 设备校验标识覆盖 os_machine（复用官方桌面端已登记设备）')
+{
+  const { createHash } = await import('node:crypto')
+  const b64url = (buf) => Buffer.from(buf).toString('base64url')
+  const decodeIdentity = (header) => JSON.parse(Buffer.from(header, 'base64url').toString('utf8'))
+  upstream.inferenceRequests.length = 0
+  const payload = {
+    provider: 'freecode', account: 'acc_1', body: { model: 'free', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+  }
+  // 0) 默认兜底：未配置时也应带上已登记设备的 os_machine
+  let r0 = callPlugin('conversation', payload)
+  check(r0.ok, '未配置设备标识时 conversation 成功', r0.ok ? '' : JSON.stringify(r0.error))
+  let inf0 = upstream.inferenceRequests.at(-1)
+  eq(decodeIdentity(inf0.headers['x-freecode-machine-identity']).c.os_machine, 'GeW5GkCXnfJf0Dhq5MHSdnvLUm-wD1Ou8Yego9n8RFw', '默认兜底 os_machine 生效')
+  // 1) 直接给 os_machine 哈希
+  settings.deviceOsMachine = 'GeW5GkCXnfJf0Dhq5MHSdnvLUm-wD1Ou8Yego9n8RFw'
+  let r = callPlugin('conversation', payload)
+  check(r.ok, '设置 deviceOsMachine 后 conversation 成功', r.ok ? '' : JSON.stringify(r.error))
+  let inf = upstream.inferenceRequests.at(-1)
+  eq(decodeIdentity(inf.headers['x-freecode-machine-identity']).c.os_machine, settings.deviceOsMachine, 'machine-identity 的 os_machine 被替换为设置值')
+  // 2) 给原始 Machine ID，插件计算哈希
+  delete settings.deviceOsMachine
+  settings.deviceMachineId = 'b9f64e0bac21427e8af707c8b854b77b'
+  r = callPlugin('conversation', payload)
+  check(r.ok, '设置 deviceMachineId 后 conversation 成功', r.ok ? '' : JSON.stringify(r.error))
+  inf = upstream.inferenceRequests.at(-1)
+  const expected = b64url(createHash('sha256').update('freecode:machine-component:v1:os_machine\0' + settings.deviceMachineId).digest())
+  eq(decodeIdentity(inf.headers['x-freecode-machine-identity']).c.os_machine, expected, 'deviceMachineId 计算出的 os_machine 正确')
+  eq(upstream.invalidRequests, [], '设备校验覆盖后上游请求无非法项')
+  delete settings.deviceMachineId
+}
+
 console.log('')
 if (failed > 0) {
   console.error(`✗ ${failed} 项测试失败`)

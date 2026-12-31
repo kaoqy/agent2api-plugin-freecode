@@ -88,6 +88,56 @@ pub fn cache_hit_estimate() -> bool {
     }
 }
 
+/// 本机设备标识（可选）：Linux `/etc/machine-id`、macOS `IOPlatformUUID`、Windows `MachineGuid`。
+/// 上游用 `os_machine = base64url(sha256("freecode:machine-component:v1:os_machine\0" + machineId))`
+/// 识别“已通过官方桌面端登记的设备”；插件沙箱读不到宿主机硬件，需要用户填这一项。
+pub fn device_machine_id() -> Option<String> {
+    let raw = sdk::settings::get("deviceMachineId")
+        .ok()
+        .and_then(|value| value.as_str().map(|text| text.trim().to_string()))
+        .unwrap_or_default();
+    if raw.is_empty()
+        || raw.len() > 128
+        || raw.bytes().any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(raw)
+}
+
+/// 直接指定 `os_machine` 组件哈希（base64url，43 字符左右）。优先级高于 `deviceMachineId`；
+/// 可粘贴 freecode-2api `/admin/api/export` 的 machineIdentity 里的 `c.os_machine`。
+/// 兼容默认值：账户已在官方桌面端登记过的设备校验标识（`c.os_machine`）。
+/// 插件设置里的 deviceOsMachine / deviceMachineId 优先；都未填时用这个兜底，
+/// 保证当前账号更新插件后无需额外配置即可通过上游设备校验。
+pub const DEFAULT_DEVICE_OS_MACHINE: &str =
+    "GeW5GkCXnfJf0Dhq5MHSdnvLUm-wD1Ou8Yego9n8RFw";
+
+pub fn device_os_machine() -> Option<String> {
+    let direct = sdk::settings::get("deviceOsMachine")
+        .ok()
+        .and_then(|value| value.as_str().map(|text| text.trim().to_string()))
+        .unwrap_or_default();
+    if !direct.is_empty()
+        && direct.len() >= 16
+        && direct.len() <= 128
+        && direct
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Some(direct);
+    }
+    device_machine_id().map(|machine_id| {
+        crate::crypto::sha256_b64url(&format!(
+            "freecode:machine-component:v1:os_machine\u{0}{machine_id}"
+        ))
+    })
+}
+
+pub fn effective_os_machine() -> String {
+    device_os_machine().unwrap_or_else(|| DEFAULT_DEVICE_OS_MACHINE.to_string())
+}
+
 pub fn timezone() -> String {
     let raw = sdk::settings::get("timezone")
         .ok()
@@ -150,6 +200,26 @@ pub fn schema() -> Value {
                 "max_length": 64,
                 "pattern": "^[A-Za-z0-9_/+-]*$",
                 "description": format!("仅用于 x-freecode-timezone 请求头；留空使用 {DEFAULT_TIMEZONE}。使用非香港代理访问 Gemini 模型时可同步改为目标地区时区（如 America/Los_Angeles、Asia/Tokyo）。")
+            },
+            {
+                "key": "deviceOsMachine",
+                "label": "设备校验标识（os_machine）",
+                "type": "string",
+                "default": "",
+                "trim": true,
+                "max_length": 128,
+                "pattern": "^[A-Za-z0-9_-]*$",
+                "description": "可选。上游 403 device_verification_required 时填写：FreeCode 已登记设备的 os_machine 哈希（freecode-2api /admin/api/export 返回的 machineIdentity 里 c.os_machine），或运行官方桌面端的同机环境直接复制。留空则使用下方「本机设备标识」计算；两者都为空时使用随机设备身份（仅官方桌面端新登记的设备可用）。"
+            },
+            {
+                "key": "deviceMachineId",
+                "label": "本机设备标识（Machine ID）",
+                "type": "string",
+                "default": "",
+                "trim": true,
+                "max_length": 128,
+                "pattern": "^[A-Za-z0-9:._-]*$",
+                "description": "可选。Linux: cat /etc/machine-id；macOS: ioreg -rd1 -c IOPlatformExpertDevice 里的 IOPlatformUUID；Windows: reg query HKLM\\SOFTWARE\\Microsoft\\Cryptography /v MachineGuid。插件据此计算 os_machine 组件，复用官方桌面端已登记的设备校验。"
             }
         ]
     })

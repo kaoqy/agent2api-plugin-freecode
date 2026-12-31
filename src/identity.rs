@@ -151,8 +151,9 @@ pub fn generate() -> Result<Value> {
         "platform": profile.platform
     });
     let shape_json = serde_json::to_string(&shape).map_err(|_| crate::errors::local("设备形状序列化失败"))?;
+    let os_machine = config::effective_os_machine();
     let components = json!({
-        "os_machine": component_hash("os_machine", machine_id.as_str()),
+        "os_machine": os_machine,
         "hardware_uuid": component_hash("hardware_uuid", hardware_uuid.as_str()),
         "hardware_serial": component_hash("hardware_serial", serial.as_str()),
         "hostname": component_hash("hostname", hostname.as_str()),

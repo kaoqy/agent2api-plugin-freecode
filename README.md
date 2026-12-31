@@ -27,14 +27,36 @@
 | 版本自愈 | 409 `client_update_required` 时提示在插件设置里更新「客户端版本号」，无需重装插件 |
 | 可选设置 | `clientVersion`（写入 `x-freecode-version`，默认 `0.1.0-rc.2049`）、`engineVersion`（桌面端引擎版本，拼成推理 User-Agent `opencode/latest/<engineVersion>/cli`，默认 `2.5.1`）、`timezone`（设备时区，默认 `Asia/Shanghai`） |
 
+## 设备校验（device_verification_required）说明（v0.4.1）
+
+上游对推理请求除了检查桌面端请求形态，还会检查 `x-freecode-machine-identity` 里的 `c.os_machine` 组件：
+它必须等于「该账号已在官方 FreeCode Desktop 上登记过的设备」的机器标识哈希：
+
+```
+os_machine = base64url(sha256("freecode:machine-component:v1:os_machine\0" + machineId))
+```
+
+- Linux `machineId` = `/etc/machine-id`
+- macOS `machineId` = `IOPlatformUUID`
+- Windows `machineId` = `MachineGuid`
+
+插件 WASM 沙箱读不到宿主机硬件，早期版本只能用随机合成设备身份，因此会收到 403 `device_verification_required`（"FreeCode couldn't verify this device right now"）。v0.4.1 在插件设置里新增两个可选字段，请求时动态覆盖 `c.os_machine`（已有账号无需重新登录）：
+
+| 设置项 | 说明 |
+|---|---|
+| `deviceOsMachine` | 直接粘贴已登记设备的 `os_machine` 哈希（43 字符 base64url）。可取自 `freecode-2api` 的 `/admin/api/export` 返回的 `machineIdentity` 里的 `c.os_machine` |
+| `deviceMachineId` | 或填本机真实机器标识（Linux `/etc/machine-id`、macOS `IOPlatformUUID`、Windows `MachineGuid`），插件自动计算 `os_machine` |
+
+取值优先级：`deviceOsMachine` > `deviceMachineId` > 内置兼容兜底值（当前账号已登记的设备校验标识，保证更新后默认可用）> 插件生成的随机设备身份。若你的账号是用另一台设备登记的，请在设置里填入该设备的 `os_machine` 或 Machine ID。
+
 ## 性能与并发（v0.1.3）
 
-- **桌面端 rc.2047/rc.2049 新门修复与 503/desktop_client_required（v0.4.0）**：
+- **桌面端 rc.2047/rc.2049 新门修复与 503/desktop_client_required（v0.4.0，v0.4.1 增加设备校验标识覆盖）**：
   - 推理 body 必须像桌面引擎请求：`system` 以 `You are Freecode` 开头，且 `tools` 含桌面引擎工具 `gravity_index`（客户端没给工具时自动追加一个永不调用的同名占位工具并设 `tool_choice: none`；有工具时保留原工具并映射 `tool_choice`）；
   - 推理头补齐 `x-freecode-resumable: 1`、`x-freecode-attention: watching`、`x-freecode-inference-progress: 1`、`x-freecode-desktop-funded-catalog: 1`、`x-freecode-ember-fallback-v1: 1`、`x-freecode-ember-turn-id`、`x-freecode-account-turn`、`x-freecode-conversation: ses_freecode_chat_<32hex>`、`accept-encoding: identity` 与桌面引擎 UA `opencode/latest/<engineVersion>/cli`；
   - **不再压缩请求体**：real 桌面端 rc.2045+ 只在特定协商下才走 gzip + `freecode_attempt`，插件此前自造的 `freecode_attempt`/gzip/`x-freecode-resume-*` 会被上游判 `Invalid resumable attempt payload.`（503）；现在改为纯 JSON + `x-freecode-resumable: 1`，与开源实测通过的请求形态一致；
   - 响应继续拆 `application/vnd.freecode.inference-progress` 信封（`queued` 行 + `status/headers` 行 + 正文），内层非 2xx 按真实状态与业务码分类；流式每 45s `renew`、结束 `release` account turn；429 忙时释放并换新 turn 重试；
-  - **设备证明门禁提示**：上游对部分账号/设备会返回 403 `device_verification_required`（"couldn't verify this device"），要求官方桌面端通过 TPM / Apple Secure Enclave 完成硬件证明；纯软件无法伪造。此时请用官方 FreeCode Desktop 在真实机器上登录同一账号完成一次设备校验，或使用独立 2API（`freecode-2api`）在已校验的同一台机器上运行，并通过其 `/admin/api/export` 导出包含真实 `machineIdentity` / `installId` 的凭据 JSON，在插件「导入凭据」中粘贴即可复用真实设备身份；
+  - **设备校验门禁提示**：上游会返回 403 `device_verification_required`（"couldn't verify this device"），只放行 `c.os_machine` 与该账号已登记设备一致的身份。v0.4.1 可在插件设置填 `deviceOsMachine`（直接填已登记设备的 os_machine 哈希，可从 `freecode-2api` `/admin/api/export` 的 `machineIdentity` 中取 `c.os_machine`）或 `deviceMachineId`（本机 Machine ID，插件自动计算哈希），无需重新登录即可复用真实设备身份；也可在插件「导入凭据」粘贴 `freecode-2api` 导出的完整 JSON；
   - `clientVersion` 默认 `0.1.0-rc.2049`、`engineVersion` 默认 `2.5.1`。
 
 - **账号配额查询（v0.1.7）**：支持 `usage.query`（开启 `capabilities.usage` 与 `account_features.usage`），直接读取与官网 `https://freecode.sh/account/usage` 页面相同的接口（`GET /api/workspace/usage` + `GET /api/workspace/funded-models?launches=1`，Bearer + DPoP）：
