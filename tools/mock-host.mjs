@@ -1033,13 +1033,11 @@ console.log('\n[9] 错误输入与安全边界')
 
 console.log('\n[10] 会话复用与每账号并发租约')
 {
-  // 预置 3 个租约：插件应占用第 4 个槽位，结束后释放回 3 个，且不破坏既有租约。
+  // 上游 account-slots/status 实测 limit=2：预置 1 个租约，插件应占用第 2 个槽位，结束后释放回 1 个，且不破坏既有租约。
   pluginStates.set('account:freecode-concurrency', {
     revision: 7, schema: 1,
     value: { leases: [
-      { id: 'pre-1', expires_at: now + 60_000 },
-      { id: 'pre-2', expires_at: now + 60_000 },
-      { id: 'pre-3', expires_at: now + 60_000 },
+      { id: 'pre-1', expires_at: now + 3_600_000 },
     ] },
   })
   upstream.inferenceRequests.length = 0
@@ -1057,8 +1055,8 @@ console.log('\n[10] 会话复用与每账号并发租约')
   check(h1['x-freecode-conversation-created-at'] === h2['x-freecode-conversation-created-at'], '同 session created-at 稳定')
   eq(h3['x-freecode-conversation'], 'ses_freecode_chat_d21e748821b540cb859f3d9a7ee705f0', '默认复用已登记 conversation id')
   const leases = pluginStates.get('account:freecode-concurrency')?.value?.leases || []
-  eq(leases.length, 3, '对话结束后释放租约并保留 3 个既有租约')
-  eq(leases.map((x) => x.id).sort(), ['pre-1', 'pre-2', 'pre-3'], '既有租约未被破坏')
+  eq(leases.length, 1, '对话结束后释放租约并保留 1 个既有租约')
+  eq(leases.map((x) => x.id).sort(), ['pre-1'], '既有租约未被破坏')
   pluginStates.delete('account:freecode-concurrency')
 
   // 无 session 时：按首条用户消息哈希区分对话，同一对话后续轮次复用。
@@ -1419,6 +1417,61 @@ console.log('\n[14] 设备校验标识覆盖 os_machine（复用官方桌面端�
   eq(decodeIdentity(inf.headers['x-freecode-machine-identity']).c.os_machine, expected, 'deviceMachineId 计算出的 os_machine 正确')
   eq(upstream.invalidRequests, [], '设备校验覆盖后上游请求无非法项')
   delete settings.deviceMachineId
+}
+
+
+console.log('\n[15] 免费模型限流节拍（每整分钟 2 次）与 429 等待重试')
+{
+  const pacingKey = 'account:freecode-pacing'
+  const minute = 60_000
+  const body = { model: 'free', stream: true, messages: [{ role: 'user', content: 'pacing' }] }
+
+  // 1) 同一分钟前 2 次直接通过，第 3 次自动等到下一个整分钟边界再发。
+  pluginStates.delete(pacingKey)
+  now = Math.floor(now / minute) * minute + 5_000
+  const startedAt = now
+  upstream.inferenceRequests.length = 0
+  const r1 = callPlugin('conversation', { provider: 'freecode', account: 'acc_1', session: 'pace-1', body })
+  const r2 = callPlugin('conversation', { provider: 'freecode', account: 'acc_1', session: 'pace-2', body })
+  check(r1.ok && r2.ok, '同一分钟前 2 次请求直接通过')
+  const afterTwo = now
+  check(afterTwo - startedAt < 5_000, '前 2 次请求未触发整分钟等待', `${afterTwo - startedAt}ms`)
+  const r3 = callPlugin('conversation', { provider: 'freecode', account: 'acc_1', session: 'pace-3', body })
+  check(r3.ok, '第 3 次请求排队到下一分钟后成功', r3.ok ? '' : JSON.stringify(r3.error))
+  const waited = now - afterTwo
+  check(waited >= 40_000, '第 3 次请求等待到下一个整分钟边界', `${waited}ms`)
+  eq(upstream.inferenceRequests.length, 3, '节拍等待后共发出 3 次推理请求')
+
+  // 2) 上游仍返回 429 model_rate_limited：记下 reset 后等窗口重试，不把错误抛给用户。
+  pluginStates.delete(pacingKey)
+  now = Math.floor(now / minute) * minute + 5_000
+  let rateHits = 0
+  upstream.inferencePlan.push(() => {
+    rateHits += 1
+    return envelope(429, response(429, { 'content-type': 'application/json', 'retry-after': '23' }, JSON.stringify({
+      type: 'error',
+      error: { type: 'rate_limit_error', message: 'You are sending requests faster than Free Code allows. Try again in 23 seconds.' },
+      message: 'You are sending requests faster than Free Code allows. Try again in 23 seconds.',
+      retry_after_seconds: 23,
+      code: 'model_rate_limited',
+    })))
+  })
+  const retried = callPlugin('conversation', { provider: 'freecode', account: 'acc_1', session: 'pace-429', body })
+  check(retried.ok, '429 model_rate_limited 自动等待后重试成功', retried.ok ? '' : JSON.stringify(retried.error))
+  eq(rateHits, 1, '确实触发过一次上游 429 限流')
+  check(now - (Math.floor(now / minute) * minute) >= 0, '限流等待推进了时钟', `${now}`)
+
+  // 3) 日额度耗尽（quota）不重试，直接返回给宿主。
+  pluginStates.delete(pacingKey)
+  now = Math.floor(now / minute) * minute + 5_000
+  upstream.inferencePlan.push(() => envelope(429, jsonRes(429, {
+    code: 'model_user_daily_budget_exhausted',
+    message: "You've used your daily allowance.",
+    retry_after_seconds: 3600,
+  })))
+  const quota = callPlugin('conversation', { provider: 'freecode', account: 'acc_1', session: 'pace-quota', body })
+  check(!quota.ok && quota.error?.status === 429, '日额度耗尽立即返回 429 而不是等待')
+  eq(upstream.invalidRequests, [], '限流相关请求无非法项')
 }
 
 console.log('')

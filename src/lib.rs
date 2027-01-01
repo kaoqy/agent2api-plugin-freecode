@@ -16,6 +16,7 @@ mod dpop;
 mod errors;
 mod identity;
 mod login;
+mod pacing;
 mod models;
 mod usage;
 

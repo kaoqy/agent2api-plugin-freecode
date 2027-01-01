@@ -7,9 +7,10 @@
 //!   `x-freecode-conversation` 与 `created-at`，吃到上游会话级前缀缓存；
 //! - 批量转换：一次 `http.read` 内的多个 Anthropic 事件合并成一次
 //!   `protocol.push`，转换后的多个 OpenAI chunk 合并成一次 `stream.chunk`；
-//! - 并发闸门：同一账号最多 4 个在途 run（上游硬限制），超出在插件内排队；
-//! - 429 `All runs are busy` 按 `Retry-After` 自动重试；普通限流带 `reset_at`
-//!   返回，交给宿主冷却/切换账号。
+//! - 并发闸门：同一账号最多 2 个在途 run（上游 account-slots 的 limit），超出在插件内排队；
+//! - 限流节拍：免费模型每个整分钟只接受 2 次推理（实测），按账号排队等到下一分钟；
+//! - 429 `All runs are busy` 按 `Retry-After` 自动重试；429 `model_rate_limited`
+//!   记下 reset 后等窗口重试，重试耗尽才带 `reset_at` 返回给宿主冷却/切换账号。
 
 use agent2api_wasm_sdk::{
     self as sdk, http, json, protocol, sse::SseDecoder, Error, Result, Value,
@@ -20,10 +21,15 @@ use crate::concurrency;
 use crate::config;
 use crate::crypto::{hex, sha256, sha256_hex, text, uuid_v4};
 use crate::errors;
+use crate::pacing;
 
 const CONVERSATION_TTL_MS: i64 = 86_400_000;
 const CACHE_ESTIMATE_TTL_MS: i64 = 3_600_000;
 const MAX_BUSY_RETRIES: u32 = 3;
+/// 被上游限流（429 model_rate_limited）后最多等窗口重试几次；
+/// 实测免费模型每个整分钟 2 次，等待上限约一分钟。
+const MAX_RATE_RETRIES: u32 = 2;
+const MAX_RATE_WAIT_MS: i64 = 90_000;
 
 pub fn strip_model(raw: &str) -> String {
     let raw = raw.trim();
@@ -946,17 +952,21 @@ pub fn forward(mut params: Value) -> Result<()> {
         0
     };
 
-    // 同账号最多 4 个在途 run；超出在这里排队，避免上游 429 All runs are busy。
+    // 同账号并发槽位上限 2（上游 account-slots/status 的 limit）；超出在这里排队，避免上游 429 All runs are busy。
     let _lease = concurrency::acquire()?;
 
     let engine_agent = config::engine_user_agent();
     let mut busy_retries = 0u32;
+    let mut rate_retries = 0u32;
     // rc.2049 桌面端推理协议：plain JSON（不带 gzip / resume-* / freecode_attempt，
     // 带了反而会被判 Invalid resumable attempt payload）+ 桌面身份句与 gravity_index 工具，
     // x-freecode-account-turn 登记账号并发槽（流式期间 45s renew，结束 release）。
     let mut turn = uuid_v4()?;
     let ember_turn = format!("msg_{}", uuid_v4()?);
-    let mut response = loop {
+    let (mut response, status, headers, pending) = loop {
+        // 上游免费模型每个整分钟只接受 2 次推理：在插件内按账号节拍排队，
+        // 用完本分钟名额就等下一个整分钟边界，而不是直接撞 429。
+        pacing::wait_slot()?;
         let extra = json!({
             "content-type": "application/json",
             "accept": "application/json",
@@ -970,7 +980,7 @@ pub fn forward(mut params: Value) -> Result<()> {
             "x-freecode-resumable": "1",
             "x-freecode-account-turn": turn,
         });
-        let response = client::send_account(
+        let mut response = client::send_account(
             "POST",
             config::MESSAGES_URL,
             extra,
@@ -979,9 +989,11 @@ pub fn forward(mut params: Value) -> Result<()> {
             Some((&conversation.0, conversation.1)),
             3_600_000,
         )?;
-        if response.status == 429 {
-            let retry_after = retry_after_ms(&response.headers);
-            let bytes = response.bytes(1024 * 1024).unwrap_or_default();
+        // 先剥掉 inference-progress 信封，拿到内层真实状态码（外层恒为 200）。
+        let (status, headers, pending) = prefetch_status(&mut response)?;
+        if status == 429 {
+            let retry_after = retry_after_ms(&headers);
+            let bytes = read_body_to(&mut response, pending, 1024 * 1024)?;
             let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
             let (code, message) = errors::parse_body(&value);
             let busy = is_runs_busy(&message, &code);
@@ -993,6 +1005,25 @@ pub fn forward(mut params: Value) -> Result<()> {
                 let wait = retry_after.unwrap_or(800).clamp(300, 3_000) as u64;
                 sdk::sleep(wait)?;
                 continue;
+            }
+            // 免费模型限流（每整分钟 2 次）：不是硬失败，记下 reset 时间后等窗口重试。
+            if !busy && !errors::is_quota_code(&code) && rate_retries < MAX_RATE_RETRIES {
+                let body_seconds = value["retry_after_seconds"]
+                    .as_i64()
+                    .or_else(|| value["error"]["retry_after_seconds"].as_i64());
+                let wait = retry_after
+                    .into_iter()
+                    .chain(body_seconds.map(|seconds| seconds.saturating_mul(1000)))
+                    .chain(pacing::wait_from_message(&message))
+                    .max()
+                    .unwrap_or_else(pacing::until_next_minute_ms);
+                if wait <= MAX_RATE_WAIT_MS {
+                    rate_retries += 1;
+                    pacing::note_rate_limited(wait);
+                    notify_turn(&turn, "release");
+                    turn = uuid_v4()?;
+                    continue;
+                }
             }
             notify_turn(&turn, "release");
             let mut error = if value.is_object() {
@@ -1012,10 +1043,13 @@ pub fn forward(mut params: Value) -> Result<()> {
             }
             return Err(error);
         }
-        break response;
+        break (response, status, headers, pending);
     };
     let result = forward_response(
-        response,
+        &mut response,
+        status,
+        &headers,
+        pending,
         &turn,
         &model,
         &wire_model,
@@ -1063,14 +1097,18 @@ fn header_pairs(value: &Value) -> Value {
 
 /// rc.2043 起推理响应是 `application/vnd.freecode.inference-progress` 信封行格式：
 /// 先若干 `{"queued":…}` 行，再一行 `{"status":N,"headers":[[k,v],…]}`，之后才是
-/// 真正的 SSE / 错误 JSON 正文。这里剥掉信封，返回内层 status / headers / 已读出的正文。
-fn unwrap_envelope(response: &mut http::Response) -> Result<Option<(u16, Value, Vec<u8>)>> {
+/// 真正的 SSE / 错误 JSON 正文。
+///
+/// 在拿到响应后立刻读出内层 status / headers 与已读出的正文前缀：外层 HTTP 恒为 200，
+/// 只有内层状态才能判断 429 限流 / 403 门禁，这样才能在进入流式转发前重试。
+/// 非信封响应原样返回外层 status / headers 与空正文（body 尚未读取）。
+fn prefetch_status(response: &mut http::Response) -> Result<(u16, Value, Vec<u8>)> {
     let content_type = response.headers["content-type"]
         .as_str()
         .unwrap_or("")
         .to_ascii_lowercase();
     if !content_type.contains("inference-progress") {
-        return Ok(None);
+        return Ok((response.status, response.headers.clone(), Vec::new()));
     }
     let mut buffer: Vec<u8> = Vec::new();
     loop {
@@ -1084,7 +1122,7 @@ fn unwrap_envelope(response: &mut http::Response) -> Result<Option<(u16, Value, 
             let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
             if let Some(status) = value["status"].as_u64() {
                 let headers = header_pairs(&value["headers"]);
-                return Ok(Some((status as u16, headers, buffer)));
+                return Ok((status as u16, headers, buffer));
             }
             // {"queued":…} 行忽略，继续等 status 行。
         }
@@ -1098,8 +1136,22 @@ fn unwrap_envelope(response: &mut http::Response) -> Result<Option<(u16, Value, 
     }
 }
 
+/// 读取响应正文（含信封拆包时已读出的前缀），最多读 `limit` 字节。
+fn read_body_to(response: &mut http::Response, mut bytes: Vec<u8>, limit: usize) -> Result<Vec<u8>> {
+    while bytes.len() < limit {
+        match response.read()? {
+            Some(chunk) => bytes.extend_from_slice(&chunk),
+            None => break,
+        }
+    }
+    Ok(bytes)
+}
+
 fn forward_response(
-    mut response: http::Response,
+    response: &mut http::Response,
+    status: u16,
+    headers: &Value,
+    pending: Vec<u8>,
     turn: &str,
     model: &str,
     wire_model: &str,
@@ -1108,22 +1160,21 @@ fn forward_response(
     cache_estimate: bool,
     previous_prompt: i64,
 ) -> Result<()> {
-    let status = response.status;
-    let mut content_type = response.headers["content-type"]
+    let content_type = headers["content-type"]
         .as_str()
         .unwrap_or("")
         .to_ascii_lowercase();
     if !(200..300).contains(&status) {
-        let retry_after = retry_after_ms(&response.headers);
+        let retry_after = retry_after_ms(headers);
         let hint = ["x-request-id", "request-id", "cf-ray", "server"]
             .iter()
             .filter_map(|key| {
-                response.headers.get(*key).and_then(Value::as_str)
+                headers.get(*key).and_then(Value::as_str)
                     .map(|value| format!("{key}={value}"))
             })
             .collect::<Vec<_>>()
             .join(" ");
-        let bytes = response.bytes(1024 * 1024).unwrap_or_default();
+        let bytes = read_body_to(response, pending, 1024 * 1024)?;
         let raw_body = String::from_utf8_lossy(&bytes).trim().to_string();
         let value = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
             json!({ "message": raw_body.chars().take(400).collect::<String>() })
@@ -1151,61 +1202,16 @@ fn forward_response(
         return Err(error);
     }
 
-    // 剥信封：内层才是真正的 SSE / JSON 正文与真实 status。
-    let mut inner_status = status;
-    let mut pending: Vec<u8> = Vec::new();
-    if let Some((inner, headers, leftover)) = unwrap_envelope(&mut response)? {
-        inner_status = inner;
-        pending = leftover;
-        let inner_ct = headers["content-type"].as_str().unwrap_or("").to_ascii_lowercase();
-        if !inner_ct.is_empty() {
-            content_type = inner_ct;
-        }
-        if !(200..300).contains(&inner_status) {
-            let mut bytes = pending;
-            while bytes.len() < 1024 * 1024 {
-                match response.read()? {
-                    Some(chunk) => bytes.extend_from_slice(&chunk),
-                    None => break,
-                }
-            }
-            let raw_body = String::from_utf8_lossy(&bytes).trim().to_string();
-            let value = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
-                json!({ "message": raw_body.chars().take(400).collect::<String>() })
-            });
-            let mut error = errors::upstream(inner_status, &value, version);
-            let facts = errors::facts_from_value(&value);
-            if facts.message.trim().is_empty() && !raw_body.is_empty() {
-                error.message = raw_body.chars().take(600).collect();
-            }
-            return Err(error);
-        }
-        if content_type.contains("text/html") {
-            return Err(Error::http(502, "FreeCode 返回了网页而不是模型回答"));
-        }
-        if content_type.contains("application/json") {
-            let mut bytes = pending;
-            while bytes.len() < 4 * 1024 * 1024 {
-                match response.read()? {
-                    Some(chunk) => bytes.extend_from_slice(&chunk),
-                    None => break,
-                }
-            }
-            let value: Value = serde_json::from_slice(&bytes)
-                .map_err(|_| Error::http(502, "FreeCode 上游返回了无法解析的 JSON"))?;
-            return emit_message_json(&value, model, version);
-        }
-    }
-
     if content_type.contains("text/html") {
         return Err(Error::http(502, "FreeCode 返回了网页而不是模型回答"));
     }
-    if content_type.contains("application/json") && pending.is_empty() {
-        let bytes = response.bytes(4 * 1024 * 1024)?;
+    if content_type.contains("application/json") {
+        let bytes = read_body_to(response, pending, 4 * 1024 * 1024)?;
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| Error::http(502, "FreeCode 上游返回了无法解析的 JSON"))?;
         return emit_message_json(&value, model, version);
     }
+    let pending = pending;
 
     let mut converter = protocol::Converter::new("anthropic", wire_model)?;
     let mut upstream_decoder = SseDecoder::default();

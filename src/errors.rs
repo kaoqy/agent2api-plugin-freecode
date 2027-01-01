@@ -312,7 +312,7 @@ fn is_rate_limit_code(code: &str) -> bool {
     )
 }
 
-fn is_quota_code(code: &str) -> bool {
+pub(crate) fn is_quota_code(code: &str) -> bool {
     matches!(
         code,
         "model_user_daily_budget_exhausted"

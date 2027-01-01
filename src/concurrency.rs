@@ -1,6 +1,7 @@
-//! 每账号并发闸门：freecode 上游同一账号同时最多 4 个 run（超出返回 429
-//! `All runs are busy`，`Retry-After: 5`）。这里用账号级持久化状态做一个
-//! 4 槽位租约队列，让超出部分在插件内短暂排队，而不是直接打上游失败。
+//! 每账号并发闸门：freecode 上游同一账号并发槽位由 `/api/workspace/account-slots/status`
+//! 给出（实测免费账号 `limit` 为 2），超出返回 429 `All runs are busy`。
+//! 这里用账号级持久化状态做一个 2 槽位租约队列，让超出部分在插件内短暂排队，
+//! 而不是直接打上游失败。
 //!
 //! 租约带过期时间：正常结束在 Drop 中释放；宿主取消/实例被杀时无法执行 Drop，
 //! 租约最多在 LEASE_MS 后自动过期，不会永久占坑。
@@ -10,7 +11,7 @@ use agent2api_wasm_sdk::{self as sdk, json, state::Scope, Error, Result, Value};
 use crate::crypto::{hex, random_bytes};
 
 const KEY: &str = "freecode-concurrency";
-const MAX_SLOTS: usize = 4;
+const MAX_SLOTS: usize = 2;
 const LEASE_MS: i64 = 180_000;
 const WAIT_BUDGET_MS: i64 = 120_000;
 const POLL_MS: u64 = 80;
@@ -72,7 +73,7 @@ pub fn acquire() -> Result<Lease> {
             }
         }
         if now >= deadline {
-            return Err(Error::http(429, "FreeCode 账号并发已满（最多 4 个同时对话），请稍后重试")
+            return Err(Error::http(429, "FreeCode 账号并发已满（最多 2 个同时对话），请稍后重试")
                 .with_code("concurrency_busy")
                 .with_reset(Some(now.saturating_add(5_000))));
         }

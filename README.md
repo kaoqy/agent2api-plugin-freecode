@@ -58,6 +58,15 @@ os_machine = base64url(sha256("freecode:machine-component:v1:os_machine\0" + mac
 
 ## 性能与并发（v0.1.3）
 
+- **上游限流压测与账号节拍排队（v0.5.0，2027-01-01 实测）**：
+  - 实测免费模型按**整分钟**计数：每个 UTC 分钟只接受 **2 次**推理请求，第 3 次起返回 429 `model_rate_limited`（`You are sending requests faster than Free Code allows. Try again in N seconds.`），在下一个整分钟边界重置（不是 5 小时额度问题，日额度此时只用了 0.7%）；
+  - 上游并发槽位 `GET /api/workspace/account-slots/status` 返回 `{"limit":2,"active":…}`，同一账号同时最多 **2** 个在途 run，超出为 429 `All runs are busy`；
+  - 插件新增 `pacing.rs`：用账号级状态做「整分钟桶」节拍排队——本分钟 2 个名额用满后，后续对话在插件内等到下一个整分钟再发；若仍收到上游 429（例如其他设备/进程也在用同一账号），按 `retry-after` / `retry_after_seconds` / `Try again in N seconds` 记下 reset 时间，广播给同账号所有等待者并自动重试（最多 2 次，单次等待 ≤90 秒）。**不再把 429 直接抛给用户**，也不再消耗宿主账号冷却/切号；
+  - 429 判定移到信封拆包之后：外层 HTTP 恒为 200，必须先读内层 `{"status":429,…}` 行才能重试（v0.4.x 之前在流式转发阶段才拆信封，导致 429 只能报错）；
+  - 并发租约槽位从 4 调整为上游实际的 2；429 busy 仍按 `Retry-After` 释放并换新 turn 重试；
+  - 日额度耗尽（`model_user_daily_budget_exhausted` 等 quota 类码）不等待，立即返回给宿主冷却/切号；
+  - 实测：同一进程连续 3 次真实推理全部 200（第 3 次自动等到下个整分钟）；4 路并发时后 2 路排队等待后也全部成功。
+
 - **桌面端 rc.2047/rc.2049 新门修复与 503/desktop_client_required（v0.4.0，v0.4.1 增加设备校验标识覆盖）**：
   - 推理 body 必须像桌面引擎请求：`system` 以 `You are Freecode` 开头，且 `tools` 含桌面引擎工具 `gravity_index`（客户端没给工具时自动追加一个永不调用的同名占位工具并设 `tool_choice: none`；有工具时保留原工具并映射 `tool_choice`）；
   - 推理头补齐 `x-freecode-resumable: 1`、`x-freecode-attention: watching`、`x-freecode-inference-progress: 1`、`x-freecode-desktop-funded-catalog: 1`、`x-freecode-ember-fallback-v1: 1`、`x-freecode-ember-turn-id`、`x-freecode-account-turn`、`x-freecode-conversation: ses_freecode_chat_<32hex>`、`accept-encoding: identity` 与桌面引擎 UA `opencode/latest/<engineVersion>/cli`；
@@ -93,9 +102,9 @@ os_machine = base64url(sha256("freecode:machine-component:v1:os_machine\0" + mac
 - **桌面端引擎 User-Agent（v0.1.8）**：freecode 推理端点新增 `desktop_client_required` 校验，要求 `User-Agent` 精确匹配当前桌面端引擎 `opencode/latest/<engineVersion>/cli`（实测 2026-12-27 为 `opencode/latest/2.5.1/cli`；`opencode/2.5.1`、`/foo`、旧引擎版本都会 403）。插件现在对推理请求发送该 User-Agent，并新增设置 `engineVersion`（默认 `2.5.1`）；上游更新桌面端后改这一项即可。`x-freecode-version` 仍由 `clientVersion` 控制（2037/2041 均可通过）。
 - **缓存命中说明（v0.1.8 实测）**：用真实账号验证，`free`（DeepSeek 4.1 Flash）与 `gemini-neon` 的 `message_start`/`message_delta` 只返回 `input_tokens` 与 `output_tokens`，即使带显式 `cache_control`、tools、`anthropic-beta` 与复用 `x-freecode-conversation`，上游也**不返回** `cache_read_input_tokens`/`cache_creation_input_tokens`。因此请求日志的缓存列显示 `—` 是上游未上报，而不是插件丢字段；插件仍保留完整的缓存字段归一化/跨事件保留逻辑，上游一旦上报即可显示并正确计费。
 - **会话复用**：优先使用宿主传入的 `session`（来自 `x-session-id`、`prompt_cache_key`、Claude Code `metadata.user_id` 等）派生稳定的 `x-freecode-conversation` 与 `x-freecode-conversation-created-at`；客户端没有会话标识时按首条用户消息哈希区分对话（v0.1.4），再退回每账号默认会话，避免多个对话共用同一个 conversation id 导致前缀缓存互相覆盖。上游会话级前缀缓存可显著降低首字延迟。
-- **每账号 4 路并发**：freecode 上游同一账号同时最多 4 个在途 run（超出返回 429 `All runs are busy`，`Retry-After: 5`）。插件用账号级租约队列把超出请求在插件内排队（4 个槽位、租约 180 秒自动过期），并对 `All runs are busy` 按 `Retry-After` 自动重试最多 3 次。
+- **每账号 2 路并发**：freecode 上游 `account-slots/status` 的 `limit` 实测为 2（超出返回 429 `All runs are busy`）。插件用账号级租约队列把超出请求在插件内排队（2 个槽位、租约 180 秒自动过期），并对 `All runs are busy` 按 `Retry-After` 自动重试最多 3 次。
 - **批量转换**：同一次 `http.read` 内的多个 Anthropic SSE 事件合并为一次 `protocol.push`，转换后的多个 OpenAI chunk 合并为一次 `stream.chunk`，减少宿主往返。
-- **限流处理**：解析 429 的 `Retry-After` 写入 `Error.reset_at`，供宿主冷却/切换账号；普通速率限制不在插件内阻塞。
+- **限流处理（v0.5.0）**：普通速率限制（每整分钟 2 次）由插件节拍排队 + 429 自动等待重试消化；只有重试耗尽或日额度耗尽（quota 类）才带 `reset_at` 返回宿主冷却/切换账号。
 - **DPoP 热路径**：账号 secret 在登录/导入时已校验，请求时跳过重复的 P-256 公钥派生。
 
 实测（2026-12-27，真实账号，短回答）：
@@ -215,7 +224,8 @@ node tools/live-smoke.mjs dist/freecode.wasm    # 真实上游冒烟（无需账
 │   ├── login.rs                 # 设备码登录 / 取消 / 登录方式
 │   ├── account.rs               # 账号视图、稳定身份、凭据 JSON 导入
 │   ├── client.rs                # 客户端头、DPoP、续期、401/403 自愈
-│   ├── concurrency.rs           # 每账号 4 槽位并发租约队列
+│   ├── concurrency.rs           # 每账号 2 槽位并发租约队列
+│   ├── pacing.rs                # 每整分钟 2 次的上游限流节拍排队
 │   ├── identity.rs              # 每账号强机器指纹与安装号
 │   ├── dpop.rs                  # ES256 DPoP（P-256 JWK）
 │   ├── chat.rs                  # 对话转发与 Anthropic SSE 结束帧校验
